@@ -19,7 +19,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const PREVIEW_LEN = 200;
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.13.1'; // keep in sync with manifest.json
+const VERSION = '2.13.2'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -3222,6 +3222,7 @@ async function syncDeleteLocal(item) {
     }
     setSyncBase(t.key, { deleted: true, rev: item.rev });
     await markKeySent(t.key);
+    notifySynced('delete', { removed: [{ key: t.key, type: t.type, entity: t.type === 'group' ? t.groupId : t.avatar, chatId: t.chatId }] });
 }
 
 /** Deleted elsewhere, but keep it: put it back in Dropbox and drop the marker. */
@@ -3563,8 +3564,13 @@ async function cleanRestore(entry) {
 }
 
 /** Tell other extensions (Chat Browser) that chats may have changed on this server. */
-function notifySynced(reason) {
-    try { document.dispatchEvent(new CustomEvent('chatautobackup:synced', { detail: { reason } })); } catch { /* ignore */ }
+/**
+ * Tell other extensions (Chat Browser, Reverie) that chats on this server changed. `removed`:
+ * chats this device deleted ({ key, type, entity, chatId }) — a list that only asks the server
+ * for recently changed files cannot see a file that is gone.
+ */
+function notifySynced(reason, { removed } = {}) {
+    try { document.dispatchEvent(new CustomEvent('chatautobackup:synced', { detail: { reason, ...(removed ? { removed } : {}) } })); } catch { /* ignore */ }
 }
 
 /** Leave this one alone until the Dropbox file changes again. */
@@ -4362,6 +4368,7 @@ function showSyncDecisions() {
         busy = true;
         wrap.querySelectorAll('.menu_button').forEach(b => b.classList.add('disabled'));
         try { await withCloudLock(fn); } catch (e) { console.error(LOG, e); toast.err(String(e?.message ?? e), 'ซิงค์'); }
+        notifySynced('decision'); // a chat written or created here: lists elsewhere refresh
         busy = false;
         renderSyncStatus();
         if (document.getElementById('cab_modal') !== wrap) return;
