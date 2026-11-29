@@ -19,7 +19,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const PREVIEW_LEN = 200;
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.13.0'; // keep in sync with manifest.json
+const VERSION = '2.13.1'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -258,7 +258,10 @@ async function dbAdd(meta, payload, sigs) {
         tx.objectStore(PAYLOAD).put({ id, ...payload });
         if (sigs) tx.objectStore(SIGS).put({ id, head: sigs.head, msgs: sigs.msgs });
         await txDone(tx);
-        if (!meta.cloud) cloud.unsent?.add(meta.key);
+        if (!meta.cloud) {
+            cloud.gen.set(meta.key, (cloud.gen.get(meta.key) || 0) + 1);
+            cloud.unsent?.add(meta.key);
+        }
         return id;
     });
 }
@@ -2045,8 +2048,14 @@ function wireEvents() {
         e.returnValue = '';
     });
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') { checkForNewVersion(); syncCheck({ visible: true }); }
+        if (document.visibilityState === 'visible') {
+            // First let go of requests the phone froze while away, so the check isn't stuck behind them.
+            abortStaleRequests();
+            checkForNewVersion();
+            syncCheck({ visible: true });
+        }
         if (document.visibilityState !== 'hidden') return;
+        noteHidden();
         // Leaving the app: write what's pending (including a change with no message event,
         // e.g. an extension updating chat metadata), then push it off the device if we can.
         if (settings().enabled) {
@@ -2120,6 +2129,9 @@ const cloud = {
     soonTimer: null,
     // Chats whose newest snapshot may not be in Dropbox yet; null = not known, scan them all.
     unsent: null,
+    // key -> count of snapshots written to be sent. A snapshot written while its chat's previous
+    // one is on its way up must keep the chat in `unsent` (see doneUnsent).
+    gen: new Map(),
     // Chats held back (key -> { hash, at, why, kind }): looked at again only when the snapshot
     // changes, a sync ran, or after HELD_RECHECK_MS — not every tick, each one a full download.
     held: new Map(),
@@ -2187,17 +2199,51 @@ async function dbxError(res) {
     try { const j = JSON.parse(t); return j.error_summary || j.error_description || j.error || t; } catch { return t || `${res.status} ${res.statusText}`; }
 }
 
-/** fetch that gives up after `ms`: a request the network dropped silently must not hold Dropbox forever. */
+// Dropbox requests in flight. Timers stop while the app is in the background, so a request the
+// phone froze half-way (switching apps) would time out only minutes after coming back, holding
+// every upload and sync behind it. Requests that lived through a trip to the background are cut
+// on return and tried again.
+const liveRequests = new Set();
+let hiddenAt = 0;
+const STALE_AFTER_HIDDEN_MS = 5_000;
+const NULL_BODY_STATUS = [101, 204, 205, 304];
+
+function noteHidden() {
+    hiddenAt = Date.now();
+    for (const r of liveRequests) r.crossed = true;
+}
+
+/** Back in the app: cut the requests that were in flight while it was away. True if any were. */
+function abortStaleRequests() {
+    const away = hiddenAt ? Date.now() - hiddenAt : 0;
+    hiddenAt = 0;
+    if (away < STALE_AFTER_HIDDEN_MS) return false;
+    let any = false;
+    for (const r of liveRequests) if (r.crossed) { r.stale = true; r.ac.abort(); any = true; }
+    return any;
+}
+
+/**
+ * fetch that gives up after `ms`: a request the network dropped silently must not hold Dropbox
+ * forever. The body is read inside the same limit, so a reply that stalls half-way gives up too.
+ * Errors from a request cut on returning to the app carry `stale: true`.
+ */
 async function fetchTimeout(url, init = {}, ms = 60_000) {
     const ac = new AbortController();
+    const live = { ac, crossed: document.visibilityState === 'hidden', stale: false };
+    liveRequests.add(live);
     const timer = setTimeout(() => ac.abort(), ms);
     try {
-        return await fetch(url, { ...init, signal: ac.signal });
+        const res = await fetch(url, { ...init, signal: ac.signal });
+        const body = NULL_BODY_STATUS.includes(res.status) ? null : await res.arrayBuffer();
+        return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
     } catch (e) {
+        if (live.stale) throw Object.assign(new Error('การเชื่อมต่อกับ Dropbox ค้างตอนสลับแอป — กำลังลองใหม่'), { stale: true });
         if (ac.signal.aborted) throw new Error('Dropbox ไม่ตอบ (หมดเวลา) — จะลองใหม่รอบหน้า');
         throw e;
     } finally {
         clearTimeout(timer);
+        liveRequests.delete(live);
     }
 }
 
@@ -2307,6 +2353,8 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
     try {
         // Snapshots per chat, newest first: every chat once, then only chats written to since.
         const byKey = new Map();
+        // Which snapshots of each chat this run has seen: one written after that stays unsent.
+        const genAt = new Map(cloud.gen);
         if (!cloud.unsent) {
             const unsent = new Set();
             for (const m of await dbAllMeta()) {
@@ -2314,16 +2362,20 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
                 byKey.get(m.key).push(m);
             }
             for (const key of [...byKey.keys()]) if (!unsent.has(key)) byKey.delete(key);
+            // Written while the list was being read (cloud.unsent was still unknown then).
+            for (const [key, n] of cloud.gen) if (genAt.get(key) !== n) unsent.add(key);
             cloud.unsent = unsent;
+            for (const key of unsent) if (!byKey.has(key)) { genAt.set(key, cloud.gen.get(key)); byKey.set(key, await dbMetaByKey(key)); }
         } else {
-            for (const key of [...cloud.unsent]) byKey.set(key, await dbMetaByKey(key));
+            for (const key of [...cloud.unsent]) { genAt.set(key, cloud.gen.get(key)); byKey.set(key, await dbMetaByKey(key)); }
         }
+        const doneUnsent = key => { if (cloud.gen.get(key) === genAt.get(key)) cloud.unsent?.delete(key); };
         const gap = Math.max(1, Number(d.intervalMin) || DEFAULTS.dropbox.intervalMin) * 60_000;
         const due = [];
         const withheld = [];
         for (const [key, list] of byKey) {
             const m = list[0];
-            if (!m || m.cloud) { cloud.unsent.delete(key); cloud.held.delete(key); continue; }
+            if (!m || m.cloud) { doneUnsent(key); cloud.held.delete(key); continue; }
             const forced = force && (!forceKeys || forceKeys.includes(key));
             if (m.shrunk && !forced) { withheld.push({ key, label: m.label, why: 'แชทสั้นลงผิดปกติ' }); continue; }
             const held = cloud.held.get(key);
@@ -2334,6 +2386,9 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
             if (!ignoreGap && !fast && Date.now() - (cloud.lastAt.get(key) || 0) < gap) continue;
             due.push({ m, forced, list });
         }
+        // The open chat first: leaving the app may leave time for one chat only.
+        const openKey = currentChatInfo()?.key;
+        if (openKey) due.sort((a, b) => (b.m.key === openKey) - (a.m.key === openKey));
         cloud.pending = due.length;
         renderDbxStatus();
         for (const { m, forced, list } of due) {
@@ -2367,7 +2422,7 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
                 const markSent = async () => {
                     m.cloud = Date.now();
                     await dbMarkCloud(m.id, m.cloud);
-                    cloud.unsent.delete(m.key);
+                    doneUnsent(m.key);
                     setCloudRecord(m.key, { ts: m.cloud, count: m.count });
                     cloud.pending--;
                 };
@@ -2438,7 +2493,7 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
             setSyncBase(m.key, { rev: up.rev, sig: mine.sig, meta: mine.meta, mk: mine.mk });
             m.cloud = Date.now();
             await dbMarkCloud(m.id, m.cloud);
-            cloud.unsent.delete(m.key);
+            doneUnsent(m.key);
             setCloudRecord(m.key, { ts: m.cloud, count: m.count });
             cloud.lastAt.set(m.key, m.cloud);
             updateIndicator();
@@ -2448,9 +2503,14 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
         }
         cloud.withheld = withheld;
     } catch (e) {
-        console.warn(LOG, 'Dropbox sync', e);
-        cloud.error = String(e?.message ?? e);
-        cloud.backoffUntil = Math.max(cloud.backoffUntil, Date.now() + 60_000);
+        if (e?.stale) {
+            // Cut on returning to the app, not a Dropbox problem: carry on right away.
+            cloud.again = { ...(cloud.again || {}), ignoreGap: true, fast: true };
+        } else {
+            console.warn(LOG, 'Dropbox sync', e);
+            cloud.error = String(e?.message ?? e);
+            cloud.backoffUntil = Math.max(cloud.backoffUntil, Date.now() + 60_000);
+        }
     } finally {
         cloud.running = false;
         renderDbxStatus();
@@ -2748,7 +2808,7 @@ function wireDbxPanel() {
 // Comparisons use message content only (name, text, swipes, hidden flag), never the
 // chat header, so the same chat on two servers compares equal.
 
-const sync = { decisions: [], missing: [], notified: new Set(), lastAt: 0, applied: 0, error: '', progress: '', timer: null };
+const sync = { decisions: [], missing: [], notified: new Set(), lastAt: 0, applied: 0, error: '', progress: '', timer: null, retryAt: 0, retryN: 0, retryTimer: null };
 const AUTO_KINDS = ['forward', 'changed', 'create', 'meta', 'remove'];
 
 function syncStoreKey() { return `cab_sync_base:${dbxSettings().appKey || ''}`; }
@@ -3662,6 +3722,9 @@ async function syncPull({ auto = false, only = null, quiet = false } = {}) {
                 if (p.tomb) { const B = syncBase(p.t.key); if (B?.deleted && B.rev === files[i].rev) continue; }
                 todo.push(i);
             }
+            // Newest first: the chat just made or continued on the other device is the one about to be opened.
+            const modified = i => Date.parse(files[i].server_modified) || 0;
+            todo.sort((a, b) => modified(b) - modified(a));
             for (let n = 0; n < todo.length; n++) {
                 const i = todo[n];
                 syncProgress(`กำลังตรวจแชท ${n + 1}/${todo.length}…`, `แชท ${n + 1}/${todo.length}`);
@@ -3689,7 +3752,8 @@ async function syncPull({ auto = false, only = null, quiet = false } = {}) {
                         out.decisions.push(item);
                     }
                 } catch (e) {
-                    if (e?.busy) continue; // the open chat is generating; next round
+                    // The open chat is generating, or the request was cut on returning to the app: next round.
+                    if (e?.busy || e?.stale) { out.retry = true; continue; }
                     console.warn(LOG, 'sync', t.key, e);
                     out.errors.push(`${t.label}: ${e?.message ?? e}`);
                     if (/Dropbox (ขอให้รอ|ยกเลิกสิทธิ์)/.test(String(e?.message))) break;
@@ -3712,7 +3776,8 @@ async function syncPull({ auto = false, only = null, quiet = false } = {}) {
                 if (prune.done) { d.markersPrunedAt = Date.now(); saveSettings(); }
             }
         } catch (e) {
-            out.errors.push(String(e?.message ?? e));
+            if (e?.stale) out.retry = true;
+            else out.errors.push(String(e?.message ?? e));
         } finally {
             sync.progress = '';
         }
@@ -3736,6 +3801,10 @@ async function syncPull({ auto = false, only = null, quiet = false } = {}) {
         watch.cardSig = cardListSig();      // nor are the cards it imported
         // Items cut short (time limit): carry on at the next check, not only when something changes.
         if (out.itemsMore) watch.localDirty = true;
+        // Chats or items this run couldn't finish (an error, a chat generating, a request cut on
+        // returning to the app). The change cursor has moved past them, so a quiet Dropbox would
+        // otherwise leave them behind until something else changed there: look again later.
+        if (!only) scheduleSyncRetry(out.errors.length ? 'error' : out.retry ? 'retry' : '');
         watch.lastCheck = Date.now();
         if (out.applied.length) notifySynced('sync');
         if (cpKeysAsked) { cpKeysAsked = false; setTimeout(() => showCpKeyDialog().catch(e => console.warn(LOG, e)), 300); }
@@ -3832,6 +3901,21 @@ function syncSoon(delay = 2000, { quiet = false } = {}) {
 }
 
 /**
+ * After a sync left something unfinished: look again in RETRY_SOON_MS (a chat that was busy, a
+ * request cut on returning to the app), or with errors after 1, 2, 4… up to 16 minutes.
+ */
+const RETRY_SOON_MS = 20_000;
+function scheduleSyncRetry(why) {
+    clearTimeout(sync.retryTimer);
+    if (!why) { sync.retryN = 0; sync.retryAt = 0; return; }
+    sync.retryN = why === 'error' ? Math.min((sync.retryN || 0) + 1, 5) : 0;
+    const delay = why === 'error' ? 60_000 * 2 ** (sync.retryN - 1) : RETRY_SOON_MS;
+    sync.retryAt = Date.now() + delay;
+    sync.retryTimer = setTimeout(() => syncCheck(), delay + 500);
+}
+const syncRetryDue = () => !!sync.retryAt && Date.now() >= sync.retryAt;
+
+/**
  * Has anything changed since the last full sync? One list_folder/continue request: if the
  * other device wrote to Dropbox, or something was saved on this device, run a full sync;
  * otherwise do nothing. visible: returning to the app — the badge shows the (short) check.
@@ -3844,7 +3928,7 @@ async function syncCheck({ visible = false } = {}) {
     if (visible && Date.now() - watch.lastCheck < 5_000) return;
     watch.lastCheck = Date.now();
     noteCardListChange();
-    if (!watch.cursor || watch.localDirty) { syncSoon(visible ? 300 : 0, { quiet: !visible }); return; }
+    if (!watch.cursor || watch.localDirty || syncRetryDue()) { syncSoon(visible ? 300 : 0, { quiet: !visible }); return; }
     if (visible) setBadge('check', '', { quiet: false });
     let changed = false, cursor = watch.cursor;
     try {
@@ -5827,6 +5911,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     local: { count: 0 }, remote: { count: 0 },
                 });
             } catch (e) {
+                if (e?.stale) { out.retry = true; continue; } // cut on returning to the app: next round
                 console.warn(LOG, 'item sync', key, e);
                 out.errors.push(`${label}: ${e?.message ?? e}`);
                 if (/Dropbox (ขอให้รอ|ยกเลิกสิทธิ์)/.test(String(e?.message))) break;
