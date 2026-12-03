@@ -19,7 +19,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const PREVIEW_LEN = 200;
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.13.2'; // keep in sync with manifest.json
+const VERSION = '2.13.3'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -4091,7 +4091,12 @@ function watchLocalSaves() {
     on('CHARACTER_EDITED', data => checkCardEdit(data?.detail?.character?.avatar));
     on('WORLDINFO_UPDATED', () => markLocalChange(['wi']));
     for (const ev of ['PERSONA_CREATED', 'PERSONA_UPDATED', 'PERSONA_RENAMED']) on(ev, () => markLocalChange(['persona']));
-    on('CHARACTER_DELETED', data => { noteDeletedHere(`card:${data?.character?.avatar ?? ''}`); markDeletion('card'); });
+    on('CHARACTER_DELETED', data => {
+        const avatar = data?.character?.avatar ?? '';
+        noteDeletedHere(`card:${avatar}`);
+        noteCardGoing(avatar);
+        markDeletion('card');
+    });
     on('PERSONA_DELETED', data => { noteDeletedHere(`persona:${data?.avatarId ?? ''}`); markDeletion('persona'); });
     watch.cardSig = cardListSig();
     // `done` resolves to whether the request succeeded.
@@ -4115,6 +4120,13 @@ function watchLocalSaves() {
                     markDeletion(delKind);
                 }).catch(() => {});
                 return;
+            }
+            // A card deleted through the API without ST's delete event (another extension calling it
+            // directly): the same as the event. The sync's own deletions hold the lock.
+            if (/\/api\/characters\/delete\b/.test(url) && !cloud.lockHeld) {
+                let avatar = null;
+                try { avatar = avatarOf(body); } catch { /* unreadable body */ }
+                if (avatar) done.then(ok => { if (ok) { noteDeletedHere(`card:${avatar}`); noteCardGoing(avatar); } }).catch(() => {});
             }
             // A sync writing into ST holds the lock; its own saves need no second look.
             if (cloud.lockHeld || !/\/api\//.test(url)) return;
@@ -4604,12 +4616,33 @@ function presetHash(obj) {
 }
 
 /** Every character card, keyed `card:<avatar>`. */
+// Cards deleted here that ST's character list may still show. ST (and TauriTavern) fires
+// CHARACTER_DELETED before it reloads the list, and after a bulk delete only once the last card is
+// gone, which on a phone can take well over the 10 s before the sync starts. A sync that still
+// found such a card listed took it for "made again here" and dropped the deletion, and the card
+// came back from Dropbox. Each one counts as gone until the list no longer has it (or for 10
+// minutes at most, so a card imported again under the same name isn't hidden for the session).
+const cardsGoing = new Map(); // avatar -> when deleted
+const CARD_GOING_MS = 10 * 60_000;
+function noteCardGoing(avatar) {
+    if (!avatar) return;
+    cardsGoing.set(String(avatar), Date.now());
+    cardHashCache.delete(String(avatar));
+}
+
 function localCards() {
     const out = new Map();
+    const listed = new Set();
     for (const ch of ctx().characters || []) {
         if (!ch?.avatar || !/\.png$/i.test(ch.avatar)) continue;
+        listed.add(ch.avatar);
+        if (cardsGoing.has(ch.avatar) && Date.now() - cardsGoing.get(ch.avatar) <= CARD_GOING_MS) continue;
         out.set(`card:${ch.avatar}`, { key: `card:${ch.avatar}`, type: 'card', avatar: ch.avatar, ch, label: `การ์ด: ${ch.name ?? ch.avatar}` });
     }
+    // The list was reloaded without it: from now on the list itself says so. (An empty list is
+    // "not loaded yet", so keep waiting.)
+    const now = Date.now();
+    for (const [a, at] of cardsGoing) if ((listed.size && !listed.has(a)) || now - at > CARD_GOING_MS) cardsGoing.delete(a);
     return out;
 }
 
@@ -5804,6 +5837,8 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
         // cards would spend its 15 s on those and never reach a card just added.
         const settled = k => { const B = bases[k]; return !!(B && !B.deleted && local.has(k) && remote.get(k)?.rev === B.rev); };
         const deleted = deletedHere();
+        // Deleted while this run was reading the lists: the card read above is on its way out.
+        for (const a of cardsGoing.keys()) local.delete(`card:${a}`);
         // A deletion marker this device already followed (nothing here, base says deleted at that
         // marker) has nothing left to do: leave it out rather than count it as one more to check.
         const followed = k => { const T = tombs.get(k), B = bases[k]; return !!(T && !remote.has(k) && !local.has(k) && !deleted.has(k) && B?.deleted && B.rev === T.rev); };
