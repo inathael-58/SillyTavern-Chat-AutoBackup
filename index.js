@@ -19,7 +19,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const PREVIEW_LEN = 200;
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.13.3'; // keep in sync with manifest.json
+const VERSION = '2.13.4'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -4012,6 +4012,17 @@ async function serverCardHash(avatar) {
 }
 
 /**
+ * Is the card's file still on the server? false only when the server says it isn't there
+ * (ST: 404; TauriTavern: 404 "Character not found"); anything else throws, so the sync looks again.
+ */
+async function cardOnServer(avatar) {
+    const res = await fetch('/api/characters/get', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: avatar }) });
+    if (res.ok) return true;
+    if (res.status === 404 || res.status === 400) return false;
+    throw new Error(`อ่านการ์ด ${avatar} ไม่สำเร็จ (${res.status})`);
+}
+
+/**
  * Deleting many cards or personas at once (e.g. Bulk Manager) easily overlaps a running
  * upload, and markLocalChange drops what happens meanwhile. A deletion must not be lost,
  * so wait for the run to end and mark it then (at worst one extra, quiet sync).
@@ -4360,6 +4371,7 @@ const SYNC_KIND = {
     new: { title: 'มีบน Dropbox แต่ไม่มีในเครื่องนี้', why: 'แชทที่สร้างจากเครื่องอื่นก่อนเริ่มใช้การซิงค์ที่นี่ หรือเคยลบไปแล้ว' },
     deleted: { title: 'ถูกลบที่อีกเครื่อง', why: 'อีกเครื่องลบแชทนี้แล้ว แต่ที่นี่มีการแก้หลังซิงค์ครั้งล่าสุด หรือเปิดแชทนี้อยู่' },
     itemdel: { title: 'ถูกลบที่อีกเครื่อง', why: 'อีกเครื่องลบไปแล้ว เลือกว่าจะลบในเครื่องนี้ด้วยหรือเก็บไว้ (การ์ด persona และ preset ที่เลือกใช้อยู่ จะไม่ถูกลบในเครื่องนี้โดยไม่ถามก่อน)' },
+    itemback: { title: 'ถูกส่งกลับขึ้น Dropbox หลังลบในเครื่องนี้', why: 'ลบในเครื่องนี้ไปแล้ว แต่อีกเครื่องส่งกลับขึ้นมาใหม่ (มักเป็นเครื่องที่ยังไม่รู้ว่าถูกลบ หรือใช้ส่วนเสริมนี้รุ่นเก่า) จะไม่ดึงกลับมาเองจนกว่าจะเลือก' },
     item: { title: 'แก้ทั้งสองฝั่ง', why: 'แก้ทั้งในเครื่องนี้และจากอีกเครื่อง หลังจากซิงค์กันครั้งล่าสุด (หรือเพิ่งเริ่มซิงค์และสองฝั่งไม่ตรงกัน)' },
 };
 
@@ -4404,6 +4416,18 @@ function showSyncDecisions() {
                 </div>
             </section>`;
             }
+            if (x.kind === 'itemback') {
+                return `
+            <section class="cab_problem">
+                <h4>${escapeHtml(x.t.label)}</h4>
+                <p><b>${escapeHtml(k.title)}</b> · ${escapeHtml(k.why)}</p>
+                ${x.when ? `<p>ฉบับ Dropbox ส่งขึ้นเมื่อ ${fmtTime(x.when)}</p>` : ''}
+                <div class="cab_buttons">
+                    <div class="menu_button cab_primary" data-i="${i}" data-a="bdel">ลบทุกเครื่อง</div>
+                    <div class="menu_button" data-i="${i}" data-a="bget">นำกลับมาในเครื่องนี้</div>
+                </div>
+            </section>`;
+            }
             if (x.kind === 'item') {
                 const btnsI = [['iremote', 'ใช้ฉบับ Dropbox', true], ['ilocal', 'ใช้ฉบับในเครื่อง'], ...(x.entry.type === 'preset' ? [['iboth', 'เก็บทั้งคู่']] : [])];
                 return `
@@ -4434,7 +4458,10 @@ function showSyncDecisions() {
         const nNew = items.filter(x => x.kind === 'new').length;
         const nGone = items.filter(x => x.kind === 'gone').length;
         const nDel = items.filter(x => x.kind === 'itemdel').length;
+        const nBack = items.filter(x => x.kind === 'itemback').length;
         const bulk = [
+            nBack > 1 && `<div class="menu_button" data-bulk="bdelall">ลบทุกเครื่องทั้งหมด: ที่ถูกส่งกลับขึ้นมาหลังลบ (${nBack})</div>`,
+            nBack > 1 && `<div class="menu_button" data-bulk="bgetall">นำกลับมาทั้งหมด: ที่ถูกส่งกลับขึ้นมาหลังลบ (${nBack})</div>`,
             nDel > 1 && `<div class="menu_button" data-bulk="ikeepall">เก็บไว้ทั้งหมด: ที่ถูกลบที่อีกเครื่อง (${nDel})</div>`,
             nDel > 1 && `<div class="menu_button" data-bulk="idelall">ลบในเครื่องนี้ทั้งหมด: ที่ถูกลบที่อีกเครื่อง (${nDel})</div>`,
             nNew > 1 && `<div class="menu_button" data-bulk="create">สร้างที่มีบน Dropbox ทั้งหมด (${nNew})</div>`,
@@ -4448,13 +4475,19 @@ function showSyncDecisions() {
             const item = items[Number(btn.dataset.i)];
             btn.addEventListener('click', act(btn, async () => {
                 const a = btn.dataset.a;
-                if (a === 'idellocal' || a === 'ikeep') {
+                if (a === 'bdel') {
+                    await deleteItemEverywhere({ ...item.entry, key: item.t.key });
+                    forgetDeletedHere(item.t.key);
+                } else if (a === 'bget') {
+                    await resolveItem(item, 'remote');
+                    forgetDeletedHere(item.t.key);
+                } else if (a === 'idellocal' || a === 'ikeep') {
                     const fresh = (await localItemsOf(item.item.type)).get(item.t.key);
                     if (!fresh) throw new Error('ไม่มีในเครื่องนี้แล้ว');
                     if (a === 'idellocal') {
                         if (!confirm(`ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`)) return;
                         await deleteItemLocally(fresh);
-                        setItemBase(item.t.key, { deleted: true, rev: item.rev });
+                        setItemBase(item.t.key, { deleted: true, rev: item.rev, byUser: true });
                     } else {
                         await keepDeletedItem(fresh);
                     }
@@ -4492,6 +4525,20 @@ function showSyncDecisions() {
         });
         wrap.querySelectorAll('[data-bulk]').forEach(btn => {
             btn.addEventListener('click', act(btn, async () => {
+                if (btn.dataset.bulk === 'bdelall' || btn.dataset.bulk === 'bgetall') {
+                    const del = btn.dataset.bulk === 'bdelall';
+                    const list = sync.decisions.filter(x => x.kind === 'itemback');
+                    if (!del && !confirm(`นำ ${list.length} รายการนี้กลับมาในเครื่องนี้?\n${list.map(x => x.t.label).join('\n')}`)) return;
+                    for (let i = 0; i < list.length; i++) {
+                        btn.textContent = `${del ? 'กำลังลบ' : 'กำลังนำกลับมา'} ${i + 1}/${list.length}…`;
+                        const x = list[i];
+                        if (del) await deleteItemEverywhere({ ...x.entry, key: x.t.key });
+                        else await resolveItem(x, 'remote');
+                        forgetDeletedHere(x.t.key);
+                        done(x);
+                    }
+                    return;
+                }
                 if (btn.dataset.bulk === 'ikeepall' || btn.dataset.bulk === 'idelall') {
                     const del = btn.dataset.bulk === 'idelall';
                     const list = sync.decisions.filter(x => x.kind === 'itemdel');
@@ -4501,7 +4548,7 @@ function showSyncDecisions() {
                         const x = list[i];
                         const fresh = (await localItemsOf(x.item.type)).get(x.t.key);
                         if (fresh) {
-                            if (del) { await deleteItemLocally(fresh); setItemBase(x.t.key, { deleted: true, rev: x.rev }); } else await keepDeletedItem(fresh);
+                            if (del) { await deleteItemLocally(fresh); setItemBase(x.t.key, { deleted: true, rev: x.rev, byUser: true }); } else await keepDeletedItem(fresh);
                         }
                         done(x);
                     }
@@ -5447,7 +5494,7 @@ async function deleteItemEverywhere(item) {
     try { await dbxRpc('files/delete_v2', { path: itemPathOf(item) }); } catch (e) {
         if (!/not_found/.test(String(e?.message))) throw e;
     }
-    setItemBase(item.key, { deleted: true, rev: up.rev });
+    setItemBase(item.key, { deleted: true, rev: up.rev, byUser: true });
 }
 
 /** Deleted elsewhere, but keep it: put it back and drop the marker. */
@@ -5850,12 +5897,19 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
         let i = 0;
         for (; i < keys.length && Date.now() < deadline; i++) {
             const key = keys[i];
-            const L = local.get(key), R = remote.get(key), T = tombs.get(key);
+            const R = remote.get(key), T = tombs.get(key);
+            let L = local.get(key);
             let B = itemBase(key);
-            if (L && deleted.has(key)) { forgetDeletedHere(key); deleted.delete(key); } // made again here
             const label = (L || R || T).label;
             syncProgress(`กำลังตรวจ preset/การ์ด/lorebook/persona/QR/regex/profile ${i + 1}/${keys.length}…`, `preset/การ์ด/อื่น ๆ ${i + 1}/${keys.length}`);
             try {
+                if (L && deleted.has(key)) {
+                    // Deleted here, yet still listed. ST's list can stay behind a delete for minutes on a
+                    // phone, or keep the card after the app was put away mid-delete (cardsGoing only lasts
+                    // the session, 10 minutes at most): ask the server before taking it for made again.
+                    if (L.type === 'card' && !(await cardOnServer(L.avatar))) { local.delete(key); L = undefined; }
+                    else { forgetDeletedHere(key); deleted.delete(key); } // made again here
+                }
                 if (key.startsWith('persona:') && B && !B.deleted && B.rev && B.hash !== 'invalid' && !isPersonaHashV2(B.hash)) {
                     B = await migratePersonaBase(key, B, L, R);
                 }
@@ -5868,7 +5922,11 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                         out.itemsSent++;
                         continue;
                     }
-                    if (B?.deleted && B.rev === T.rev) { await keepDeletedItem(L); out.itemsSent++; continue; } // made again here since
+                    if (B?.deleted && B.rev === T.rev) {
+                        // Deleted here at this marker. A card still listed may just be ST's list lagging behind.
+                        if (L.type === 'card' && !(await cardOnServer(L.avatar))) continue;
+                        await keepDeletedItem(L); out.itemsSent++; continue; // made again here since
+                    }
                     // Cards and personas are never removed from this device without asking.
                     if (L.type !== 'card' && L.type !== 'persona' && B && !B.deleted && (await itemHash(L)) === B.hash && !(await inUseHere(L))) {
                         badgeApply(label);
@@ -5904,6 +5962,20 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     forgetDeletedHere(key);
                     deleted.delete(key);
                     if (!deletesOn) setItemBase(key, { rev: R.rev, hash: B?.hash ?? null }); // don't bring it back either
+                    continue;
+                }
+                // Deleted on this device (by the user here, or agreed to when another device deleted it),
+                // and now back in Dropbox: a device that hadn't followed the deletion (an older version
+                // of this extension, or one away while it happened) sent it up again. Don't import it
+                // without asking; it would come back on every device.
+                if (!L && B?.deleted && ['wi', 'preset', 'card', 'persona'].includes(R.type)) {
+                    if (listedHere(R.type)) {
+                        out.decisions.push({
+                            kind: 'itemback', t: { key, label: R.type === 'card' ? `${label} (${R.avatar})` : label, chatId: '' },
+                            rev: R.rev, entry: R, item: null, when: Date.parse(R.client_modified) || Date.parse(R.server_modified) || 0,
+                            local: { count: 0 }, remote: { count: 0 },
+                        });
+                    }
                     continue;
                 }
                 if (B && B.rev === R.rev && !comeBack) {
