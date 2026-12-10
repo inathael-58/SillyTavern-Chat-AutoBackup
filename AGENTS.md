@@ -1,6 +1,6 @@
 # Chat Auto Backup — handoff for coding agents
 
-Repo `inathael-58/SillyTavern-Chat-AutoBackup` (public) · SillyTavern extension · version **2.13.4** · default branch `main` · handoff written 2026-12-09.
+Repo `inathael-58/SillyTavern-Chat-AutoBackup` (public) · SillyTavern extension · version **2.13.5** · default branch `main` · handoff written 2026-12-09.
 
 The README is the user guide (Thai). This file is for whoever changes the code.
 
@@ -36,10 +36,12 @@ IndexedDB (snapshots). localStorage `cab_cloud_state`, `cab_dbx_verifier` (Dropb
 - **Highest-risk repo: it can delete or overwrite the user's data on every device.** No automated tests. Reason through every sync change for both devices and for a sync that runs while the list is still loading.
 - Recent fixes were all about deletions coming back or being lost across devices (2.13.x). Read `git log` before touching deletion markers.
 - A request frozen by switching apps (iOS) must not block every later sync (2.13.1).
+- Personas, regex and connection profiles live in ST's settings.json, saved ~1 s after a change. A match recorded after writing one is provisional until a settings save is seen (`setItemBaseWritten`); use it, not `setItemBase`, after writing these into ST (2.13.5).
 - index.js is 6000+ lines; edit locally, don't restructure.
 
 ## Latest changes (newest first)
 
+- 2026-12-10 Keep a persona applied by the sync when the app closes before ST saves it (2.13.5)
 - 2026-12-07 Stop deleted cards coming back after a trip to another device (2.13.4)
 - 2026-12-03 Keep a card deletion when the sync runs before the list reloads (2.13.3)
 - 2026-11-29 Name the chats a sync deleted in the synced event (2.13.2)

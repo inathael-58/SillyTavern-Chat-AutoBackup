@@ -204,6 +204,7 @@
 /* ---------------------------------------------------------------- v1.3: change summary, full-text view */
 #cab_modal .cab_changes {
     font-size: 0.85em;
+    overflow-wrap: anywhere;
     color: var(--SmartThemeQuoteColor, #e18a24);
     margin: 1px 0 2px;
 }

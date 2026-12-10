@@ -19,7 +19,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const PREVIEW_LEN = 200;
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.13.4'; // keep in sync with manifest.json
+const VERSION = '2.13.5'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -4113,6 +4113,11 @@ function watchLocalSaves() {
     // `done` resolves to whether the request succeeded.
     const noteRequest = (url, body, done) => {
         try {
+            // ST saving settings.json: what the sync wrote into ST's settings is now on the server.
+            if (/\/api\/settings\/save\b/.test(url)) {
+                const n = ++settingsSaveSeq;
+                done.then(ok => { if (ok) settingsSaved(n); }).catch(() => {});
+            }
             // A lorebook or preset deleted by the user (ST's editor, rename, Bulk Manager): remember it so
             // the sync passes the deletion on instead of bringing the file back from Dropbox. Recorded even
             // while a sync runs; the sync's own deletions are told apart by key.
@@ -4435,6 +4440,7 @@ function showSyncDecisions() {
                 <h4>${escapeHtml(x.t.label)}</h4>
                 <p><b>${escapeHtml(k.title)}</b> · ${escapeHtml(k.why)}</p>
                 ${x.when ? `<p>ฉบับ Dropbox ส่งขึ้นเมื่อ ${fmtTime(x.when)}</p>` : ''}
+                ${x.diff ? `<p class="cab_changes">ต่างกันที่: ${escapeHtml(x.diff.length ? x.diff.join(' · ') : 'รูป')}</p>` : ''}
                 <div class="cab_buttons">${btnsI.map(([a, label, primary]) =>
                     `<div class="menu_button${primary ? ' cab_primary' : ''}" data-i="${i}" data-a="${a}">${escapeHtml(label)}</div>`).join('')}</div>
             </section>`;
@@ -4487,7 +4493,7 @@ function showSyncDecisions() {
                     if (a === 'idellocal') {
                         if (!confirm(`ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`)) return;
                         await deleteItemLocally(fresh);
-                        setItemBase(item.t.key, { deleted: true, rev: item.rev, byUser: true });
+                        setItemBaseWritten(item.t.key, { deleted: true, rev: item.rev, byUser: true });
                     } else {
                         await keepDeletedItem(fresh);
                     }
@@ -4548,7 +4554,7 @@ function showSyncDecisions() {
                         const x = list[i];
                         const fresh = (await localItemsOf(x.item.type)).get(x.t.key);
                         if (fresh) {
-                            if (del) { await deleteItemLocally(fresh); setItemBase(x.t.key, { deleted: true, rev: x.rev, byUser: true }); } else await keepDeletedItem(fresh);
+                            if (del) { await deleteItemLocally(fresh); setItemBaseWritten(x.t.key, { deleted: true, rev: x.rev, byUser: true }); } else await keepDeletedItem(fresh);
                         }
                         done(x);
                     }
@@ -4606,6 +4612,65 @@ function setItemBase(key, rec) {
         if (rec) all[key] = rec; else delete all[key];
         localStorage.setItem(itemStoreKey(), JSON.stringify(all));
     } catch { /* storage unavailable: items just get compared again */ }
+}
+
+// Personas, regex scripts and connection profiles live in ST's settings.json, which ST writes
+// about a second after a change (debounced), and not at all when the app is closed or put away
+// first (iOS). A match recorded before that write reached the server made, after a reload, the
+// older copy still on the server look like an edit made here: it was sent over the newer one
+// (a persona's pronouns flipping back and forth, conflicts nobody caused). Such a match stays
+// provisional until a settings save that started after it succeeds; one whose save never came
+// is put back, on the next load, to the match before it, so the item is compared again.
+const SETTINGS_KINDS = new Set(['persona', 'rx', 'cp']);
+const unsavedHere = new Set(); // keys written this page load whose settings save hasn't been seen
+let settingsSaveSeq = 0;       // settings save requests started this page load
+function unsavedStoreKey() { return `cab_item_unsaved:${dbxSettings().appKey || ''}`; }
+function unsavedItems() {
+    try { return JSON.parse(localStorage.getItem(unsavedStoreKey()) || '{}') || {}; } catch { return {}; }
+}
+function setUnsavedItems(all) {
+    try {
+        if (Object.keys(all).length) localStorage.setItem(unsavedStoreKey(), JSON.stringify(all));
+        else localStorage.removeItem(unsavedStoreKey());
+    } catch { /* storage unavailable */ }
+}
+
+/** Record a match after writing an item into ST (or sending it from ST's memory). */
+function setItemBaseWritten(key, rec) {
+    if (SETTINGS_KINDS.has(kindOfKey(key))) {
+        const all = unsavedItems();
+        // The match before the first unsaved write is what the server's copy still matches.
+        all[key] = { prev: key in all ? all[key].prev : itemBase(key), seq: settingsSaveSeq };
+        setUnsavedItems(all);
+        unsavedHere.add(key);
+    }
+    setItemBase(key, rec);
+}
+
+/** A settings save request number `n` (started this page load) succeeded. */
+function settingsSaved(n) {
+    const all = unsavedItems();
+    let changed = false;
+    for (const [key, u] of Object.entries(all)) {
+        if (!unsavedHere.has(key) || !(u.seq < n)) continue; // an earlier load's, or a save started before the write
+        delete all[key];
+        unsavedHere.delete(key);
+        changed = true;
+    }
+    if (changed) setUnsavedItems(all);
+}
+
+/** Writes from an earlier page load that never reached the server: back to the match before them. */
+function restoreUnsavedBases() {
+    const all = unsavedItems();
+    let changed = false;
+    for (const [key, u] of Object.entries(all)) {
+        if (unsavedHere.has(key)) continue; // this load's: ST still holds it and will save it
+        setItemBase(key, u?.prev ?? null);
+        delete all[key];
+        changed = true;
+    }
+    if (changed) { setUnsavedItems(all); console.info(LOG, 'settings items not saved before the app closed; comparing them again'); }
 }
 
 const presetPath = (apiId, name) => `/presets/${apiId}/${dbxSeg(name)}.json`;
@@ -5638,7 +5703,7 @@ async function uploadItem(item, h, rev) {
         if (/conflict/.test(String(e?.message))) throw new Error('ใน Dropbox เพิ่งเปลี่ยน — จะเทียบใหม่รอบหน้า');
         throw e;
     }
-    setItemBase(item.key, { rev: up.rev, hash: h });
+    setItemBaseWritten(item.key, { rev: up.rev, hash: h }); // sent from ST's memory, maybe not saved yet
 }
 
 /** Save a preset file and update ST's in-memory list; re-apply it when it is the one selected. */
@@ -5756,6 +5821,22 @@ async function migratePersonaBase(key, B, L, R) {
     return rec;
 }
 
+/**
+ * What differs between this side's persona and Dropbox's, for the "edited on both sides" question
+ * (pronouns are kept on the persona by the Pronouns extension). Empty: only the picture differs.
+ */
+function personaDiff(here, there) {
+    const a = here?.descriptor ?? {}, b = there?.descriptor ?? {};
+    const out = [];
+    if ((here?.name ?? '') !== (there?.name ?? '')) out.push(`ชื่อ (ในเครื่อง "${here?.name ?? ''}" · Dropbox "${there?.name ?? ''}")`);
+    if ((a.description ?? '') !== (b.description ?? '')) out.push('คำอธิบาย');
+    const pron = d => { const p = lean(d.pronoun ?? {}); return [p.subjective, p.objective].filter(Boolean).join('/') || 'ไม่ได้ตั้ง'; };
+    if (stableJson(lean(a.pronoun ?? {})) !== stableJson(lean(b.pronoun ?? {}))) out.push(`pronouns (ในเครื่อง ${pron(a)} · Dropbox ${pron(b)})`);
+    const rest = d => { const { description, pronoun, ...r } = d; return stableJson(lean(r)); };
+    if (rest(a) !== rest(b)) out.push('ตั้งค่าอื่น เช่น ตำแหน่ง lorebook หรือการผูกกับตัวละคร');
+    return out;
+}
+
 /** Show personas written from Dropbox in ST's persona list (pictures included) without a reload. */
 async function refreshPersonaList() {
     try { await (await stPersonas())?.getUserAvatars?.(true); } catch (e) { console.warn(LOG, e); }
@@ -5791,6 +5872,7 @@ async function refreshCardsAfter(applied) {
  * new characters exist when their chats arrive). auto: stop after ~15 s, continue next round.
  */
 async function syncItems(entries, out, { auto = false, want = new Set(), prune = null } = {}) {
+    restoreUnsavedBases();
     const d = dbxSettings();
     const doPresets = d.syncPresets !== false, doCards = d.syncCards !== false;
     const doWorlds = d.syncLorebooks !== false, doPersonas = d.syncPersonas !== false;
@@ -5931,7 +6013,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     if (L.type !== 'card' && L.type !== 'persona' && B && !B.deleted && (await itemHash(L)) === B.hash && !(await inUseHere(L))) {
                         badgeApply(label);
                         await deleteItemLocally(L);
-                        setItemBase(key, { deleted: true, rev: T.rev });
+                        setItemBaseWritten(key, { deleted: true, rev: T.rev });
                         out.itemsApplied.push(`ลบ ${label}`);
                         continue;
                     }
@@ -6012,7 +6094,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                 if (!L || (B && lh === B.hash)) {
                     badgeApply(L?.label ?? R.label);
                     await applyItem(R, content, L);
-                    setItemBase(key, { rev: R.rev, hash: await hashAfterApply(R, content, key) });
+                    setItemBaseWritten(key, { rev: R.rev, hash: await hashAfterApply(R, content, key) });
                     if (R.type === 'card') cardsApplied.push({ key, rev: R.rev });
                     if (R.type === 'persona') personasApplied++;
                     out.itemsApplied.push(L?.label ?? R.label);
@@ -6021,6 +6103,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                 if (B && content.hash === B.hash) { await uploadItem(L, lh, R.rev); out.itemsSent++; continue; }
                 out.decisions.push({
                     kind: 'item', t: { key, label, chatId: '' }, rev: R.rev, entry: R, item: L,
+                    diff: R.type === 'persona' ? personaDiff(L.obj, content.obj) : null,
                     when: Date.parse(R.client_modified) || Date.parse(R.server_modified) || 0,
                     local: { count: 0 }, remote: { count: 0 },
                 });
@@ -6091,7 +6174,7 @@ async function resolveItem(x, how) {
         return copy;
     }
     await applyItem(x.entry, content, x.item);
-    setItemBase(key, { rev: x.rev, hash: await hashAfterApply(x.entry, content, key) });
+    setItemBaseWritten(key, { rev: x.rev, hash: await hashAfterApply(x.entry, content, key) });
     if (x.entry.type === 'card') await refreshCardsAfter([{ key, rev: x.rev }]);
     if (x.entry.type === 'persona') await refreshPersonaList();
 }
