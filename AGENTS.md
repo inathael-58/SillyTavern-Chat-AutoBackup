@@ -1,6 +1,6 @@
 # Chat Auto Backup — handoff for coding agents
 
-Repo `inathael-58/SillyTavern-Chat-AutoBackup` (public) · SillyTavern extension · version **2.15.0** · default branch `main` · handoff written 2026-12-09.
+Repo `inathael-58/SillyTavern-Chat-AutoBackup` (public) · SillyTavern extension · version **2.16.0** · default branch `main` · handoff written 2026-12-09.
 
 The README is the user guide (Thai). This file is for whoever changes the code.
 
@@ -21,26 +21,31 @@ IndexedDB (snapshots and item fingerprint cache). localStorage `cab_cloud_state`
 - `README.md` (312 lines) — User guide (Thai).
 - `diagnostics.js` (161 lines) — Shared file (same in every repo). Copy whole; never edit here only.
 - `float-colors.js` (93 lines) — Shared file (same in every repo). Copy whole; never edit here only.
-- `index.js` (6341 lines) — Chat Auto Backup — SillyTavern UI extension Keeps rolling snapshots of every chat in the browser's IndexedDB, so a copy survives even when the server fails to save,…
+- `index.js` — Chat Auto Backup — SillyTavern UI extension: IndexedDB backup, Dropbox two-way sync, floating status button, in-app modals and confirm sheets.
+- `lib.js` — Pure logic (no DOM, no SillyTavern imports): hashing, message signatures/diffing, Dropbox path encoding, chat state & 3-way metadata merge, `classifyChatSync`, `filterDeltaChatEntries`, card/persona hashing.
 - `manifest.json` (12 lines) — ST extension manifest.
-- `style.css` (373 lines) — Chat Auto Backup — uses SillyTavern theme variables so it follows any theme
+- `package.json` — `npm test` runs `node --test test/*.test.mjs`.
+- `style.css` — Chat Auto Backup — uses SillyTavern theme variables and `theme-palette.js` so it follows any theme.
+- `test/lib.test.mjs` — Unit tests for `lib.js`.
 - `theme-palette.js` (247 lines) — Shared file (same in every repo). Copy whole; never edit here only.
 
 ## Build, test, release
 
-- No automated tests. Check changes by reasoning and, for UI, on a phone-width screen.
-- Release: bump `manifest.json` version **and** `const VERSION` in `index.js` together.
+- Tests: `npm test` (runs `node --test test/*.test.mjs`). Run before every commit.
+- Release: bump `manifest.json` version **and** `const VERSION` in `index.js` together (also keep `package.json` in sync).
 
 ## Watch out
 
-- **Highest-risk repo: it can delete or overwrite the user's data on every device.** No automated tests. Reason through every sync change for both devices and for a sync that runs while the list is still loading.
+- **Highest-risk repo: it can delete or overwrite the user's data on every device.** Run `npm test` and reason through every sync change for both devices and for a sync that runs while the list is still loading.
 - Recent fixes were all about deletions coming back or being lost across devices (2.13.x). Read `git log` before touching deletion markers.
 - A request frozen by switching apps (iOS) must not block every later sync (2.13.1).
 - Personas, regex and connection profiles live in ST's settings.json, saved ~1 s after a change. A match recorded after writing one is provisional until a settings save is seen (`setItemBaseWritten`); use it, not `setItemBase`, after writing these into ST (2.13.5).
+- Never use `window.confirm()`, `window.alert()`, or `window.prompt()` — use `confirmSheet()` so iOS WKWebView / TauriTavern never blocks or fails silently.
 - index.js is 6000+ lines; edit locally, don't restructure.
 
 ## Latest changes (newest first)
 
+- 2026-12-15 Replace window.confirm with in-app confirmSheet and extract pure sync logic into lib.js with unit tests (2.16.0)
 - 2026-12-15 Add delta chat sync, 1-RTT uploads, batch pruning, and persisted item caches (2.15.0)
 - 2026-12-15 Speed up sync and capture, and harden TauriTavern cold-swipe uploads (2.14.0)
 - 2026-12-10 Keep a persona applied by the sync when the app closes before ST saves it (2.13.5)

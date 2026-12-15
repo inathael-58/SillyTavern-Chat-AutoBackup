@@ -347,10 +347,101 @@
 }
 body.no-blur #cab_modal .cab_dialog { background: var(--cab-solid); }
 
+/* ---------------------------------------------------------------- in-app confirm sheet
+   Replaces window.confirm() for iOS Safari / TauriTavern WKWebView. Stacks above #cab_modal
+   with no transform on the fixed layer and an opaque palette-backed surface. */
+#cab_confirm {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    z-index: 10060;
+    background: rgba(0, 0, 0, 0.58);
+    display: flex;
+    box-sizing: border-box;
+    padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+             max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    overflow: hidden;
+}
+#cab_confirm .cab_confirm_dialog {
+    margin: auto;
+    box-sizing: border-box;
+    width: min(440px, 100%);
+    max-width: 100%;
+    max-height: min(85dvh, 100%);
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--cab-p-surface, var(--SmartThemeBlurTintColor));
+    color: var(--cab-p-fg, var(--SmartThemeBodyColor));
+    border: 1px solid var(--cab-p-line, var(--SmartThemeBorderColor));
+    border-radius: 10px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+    overflow: hidden;
+}
+#cab_confirm .cab_head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--cab-p-line, var(--SmartThemeBorderColor));
+    flex-shrink: 0;
+}
+#cab_confirm .cab_close { width: auto; margin: 0; flex-shrink: 0; }
+#cab_confirm .cab_confirm_body {
+    padding: 12px 14px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+#cab_confirm .cab_confirm_actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--cab-p-line, var(--SmartThemeBorderColor));
+    flex-shrink: 0;
+}
+#cab_confirm .cab_confirm_actions .menu_button {
+    width: auto;
+    margin: 0;
+    padding: 6px 14px;
+    font-family: inherit;
+    transition: transform var(--animation-duration, 120ms) cubic-bezier(0.23, 1, 0.32, 1);
+}
+#cab_confirm .cab_confirm_actions .menu_button:active { transform: scale(0.97); }
+#cab_confirm .cab_confirm_primary {
+    border-color: var(--SmartThemeQuoteColor);
+    font-weight: 700;
+}
+html.cab-pal #cab_confirm .cab_confirm_primary {
+    background: var(--cab-p-accent);
+    color: var(--cab-p-on-accent);
+    border-color: var(--cab-p-accent);
+}
+#cab_confirm .cab_confirm_danger {
+    border-color: var(--cab-p-danger, currentColor);
+    color: var(--cab-p-danger, currentColor);
+    font-weight: 700;
+}
+body.reduced-motion #cab_confirm *,
+body.reduced-motion #cab_confirm { transition: none !important; animation: none !important; }
+@media (prefers-reduced-motion: reduce) {
+    #cab_confirm, #cab_confirm * { transition: none !important; animation: none !important; }
+}
+
 /* แม่แบบสีที่อ่านออกเสมอ (theme-palette.js) — เฉพาะแผงที่แสดงข้อมูล: พื้นทึบ และสีเน้น/ตัวอักษรตัดกับพื้นจริง
    ทำงานเมื่อคำนวณสีสำเร็จแล้วเท่านั้น (<html class="cab-pal">) ถ้าไม่สำเร็จจะใช้สีธีมตรง ๆ แบบเดิม
    ป้ายสถานะลอย (#cab_indicator) ไม่อยู่ในนี้ — คงความโปร่งไว้ให้กลืนกับหน้าจอ */
-html.cab-pal :is(#cab_modal, #cab_settings, .cab_settings) {
+html.cab-pal :is(#cab_modal, #cab_confirm, #cab_settings, .cab_settings) {
     --SmartThemeBlurTintColor: var(--cab-p-surface);
     --SmartThemeBodyColor: var(--cab-p-fg);
     --SmartThemeQuoteColor: var(--cab-p-accent-text);
@@ -366,9 +457,9 @@ html.cab-pal :is(#cab_modal, #cab_settings, .cab_settings) {
 /* ST draws inputs with a grey film (var(--black30a)) that turns muddy on light themes.
    In these panels, once the palette is ready, inputs take its card surface and readable
    text instead, so no custom CSS is needed. */
-html.cab-pal :where(#cab_modal, #cab_settings, .cab_settings) :is(.text_pole, textarea, select, input:is([type="text"], [type="search"], [type="number"], [type="url"], [type="email"], [type="password"], :not([type]))) {
+html.cab-pal :where(#cab_modal, #cab_confirm, #cab_settings, .cab_settings) :is(.text_pole, textarea, select, input:is([type="text"], [type="search"], [type="number"], [type="url"], [type="email"], [type="password"], :not([type]))) {
     background-color: var(--cab-p-surface2);
     color: var(--cab-p-fg);
     border-color: var(--cab-p-line);
 }
-html.cab-pal :where(#cab_modal, #cab_settings, .cab_settings) :is(.text_pole, textarea, input)::placeholder { color: var(--cab-p-muted); opacity: 1; }
+html.cab-pal :where(#cab_modal, #cab_confirm, #cab_settings, .cab_settings) :is(.text_pole, textarea, input)::placeholder { color: var(--cab-p-muted); opacity: 1; }

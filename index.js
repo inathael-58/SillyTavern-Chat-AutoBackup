@@ -10,6 +10,15 @@
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
+import {
+    PREVIEW_LEN, hash, escapeHtml, fmtBytes, safeFileName, runPool,
+    decodeEntities, cleanText, msgSig, sigHash, lastMsgInfo, deriveFromJsonl, fmtIds, describeChanges,
+    dbxArg, dbxSeg, dbxUnseg, dbxPathOf, dbxTombPathOf, parseChatPath,
+    syncMsgKey, syncMsgKeyWith, parseJsonl, toJsonl, jsonlHash,
+    META_VOLATILE, stableJson, metaSig, metaEq, metaKeySigs, chatState, mergeChatMeta, isAncestor,
+    classifyChatSync, filterDeltaChatEntries,
+    lean, cardDataHash, PERSONA_HASH_V, isPersonaHashV2, personaHashV1, personaHash, isImageDataUrl, remotePersonaHash,
+} from './lib.js';
 const MODULE = 'chat_autobackup';
 const DB_NAME = 'ST_ChatAutoBackup';
 const DB_VERSION = 3;
@@ -18,9 +27,8 @@ const PAYLOAD = 'payload';
 const SIGS = 'sigs';        // per-snapshot message signatures, used to describe what changed
 const CACHE = 'cache';      // persisted card/persona fingerprint hashes (avoids full re-reads on cold start)
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
-const PREVIEW_LEN = 200;
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.15.0'; // keep in sync with manifest.json
+const VERSION = '2.16.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -90,30 +98,6 @@ function saveSettings() {
     ctx().saveSettingsDebounced();
 }
 
-// cyrb53 — fast non-crypto 53-bit hash, good enough for change detection
-function hash(str) {
-    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
-    for (let i = 0; i < str.length; i++) {
-        const c = str.charCodeAt(i);
-        h1 = Math.imul(h1 ^ c, 2654435761);
-        h2 = Math.imul(h2 ^ c, 1597334677);
-    }
-    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
-}
-
-function escapeHtml(s) {
-    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-function fmtBytes(n) {
-    if (!n) return '0 B';
-    const u = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
-    return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${u[i]}`;
-}
-
 function fmtTime(ts) {
     const d = new Date(ts);
     const p = n => String(n).padStart(2, '0');
@@ -124,10 +108,6 @@ function fileStamp(ts) {
     const d = new Date(ts);
     const p = n => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}@${p(d.getHours())}h${p(d.getMinutes())}m${p(d.getSeconds())}s`;
-}
-
-function safeFileName(s) {
-    return String(s).replace(/[\\/:*?"<>|]+/g, '_').trim() || 'chat';
 }
 
 function downloadBlob(blob, name) {
@@ -168,23 +148,6 @@ function lsReadJson(key, fallback) {
 function lsWriteJson(key, val) {
     lsCache.set(key, val);
     localStorage.setItem(key, JSON.stringify(val));
-}
-
-/** Run `fn(item, index)` over `items` with at most `limit` in flight at once. */
-async function runPool(items, limit, fn) {
-    const arr = Array.isArray(items) ? items : [...items];
-    if (!arr.length) return [];
-    const results = new Array(arr.length);
-    let next = 0;
-    const workers = Array.from({ length: Math.min(limit, arr.length) }, async () => {
-        for (;;) {
-            const idx = next++;
-            if (idx >= arr.length) break;
-            results[idx] = await fn(arr[idx], idx);
-        }
-    });
-    await Promise.all(workers);
-    return results;
 }
 
 // ---------------------------------------------------------------- compression
@@ -430,125 +393,7 @@ async function dbDeleteCache(keys) {
     });
 }
 
-// ---------------------------------------------------------------- message text & signatures
-
-// HTML formatting tags: drop the tag, keep the words inside. Every other tag —
-// <scene>, <status>, <thinking>, <details>, <div>… (usually regex-rendered
-// blocks) — is dropped together with its content.
-const INLINE_TAGS = ['a', 'abbr', 'b', 'big', 'blockquote', 'br', 'center', 'cite', 'code', 'del', 'em', 'font',
-    'hr', 'i', 'ins', 'kbd', 'mark', 'p', 'q', 'rp', 'rt', 'ruby', 's', 'small', 'span', 'strike', 'strong',
-    'sub', 'sup', 'tt', 'u', 'wbr'];
-const BLOCK_RE = new RegExp(`<(?!(?:${INLINE_TAGS.join('|')})(?=[\\s/>]))([a-zA-Z][\\w:-]*)(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
-const ANY_TAG_RE = /<\/?[a-zA-Z][^>]*>/g;
-
-function decodeEntities(t) {
-    return t.replace(/&(nbsp|amp|lt|gt|quot|#39|apos);/g, (_, e) => ({ nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", apos: "'" }[e]));
-}
-
-/** Readable text of a message for previews: tag blocks removed, formatting tags unwrapped. */
-function cleanText(text, { keepLines = false } = {}) {
-    const src = String(text ?? '').replace(/<!--[\s\S]*?-->/g, '');
-    const finish = t => {
-        t = t.replace(/<br\s*\/?>/gi, '\n').replace(/<\/p\s*>/gi, '\n').replace(ANY_TAG_RE, '');
-        t = decodeEntities(t);
-        return keepLines
-            ? t.replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim()
-            : t.replace(/\s+/g, ' ').trim();
-    };
-    let out = src;
-    for (let i = 0; i < 25; i++) { // repeat for nested blocks
-        const next = out.replace(BLOCK_RE, ' ');
-        if (next === out) break;
-        out = next;
-    }
-    // Whole message wrapped in one custom tag? Then keep the words instead of nothing.
-    return finish(out) || finish(src);
-}
-
-/** mes-hash | swipe count | selected swipe | whole-message hash */
-function msgSig(m, json, mesHash = hash(String(m?.mes ?? ''))) {
-    const sw = Array.isArray(m?.swipes) ? m.swipes.length : 0;
-    return `${mesHash}|${sw}|${Number(m?.swipe_id) || 0}|${hash(json)}`;
-}
-
-function sigHash(sigs) {
-    return hash(`${sigs.head}\n${sigs.msgs.join('\n')}`);
-}
-
-function lastMsgInfo(m) {
-    const sw = Array.isArray(m?.swipes) ? m.swipes.length : 0;
-    return {
-        preview: cleanText(m?.mes).slice(0, PREVIEW_LEN),
-        previewName: m?.name ?? '',
-        swipe: sw > 1 ? [(Number(m.swipe_id) || 0) + 1, sw] : null,
-    };
-}
-
-/** Rebuild signatures + preview from a stored JSONL snapshot. */
-function deriveFromJsonl(text) {
-    const lines = String(text).split('\n').filter(l => l.trim());
-    let head = '';
-    let start = 0;
-    if (lines.length) {
-        const first = JSON.parse(lines[0]);
-        if (first && typeof first === 'object' && !('mes' in first)) { head = hash(lines[0]); start = 1; }
-    }
-    const msgs = [];
-    let last = null;
-    for (let i = start; i < lines.length; i++) {
-        last = JSON.parse(lines[i]);
-        msgs.push(msgSig(last, lines[i]));
-    }
-    const sigs = { head, msgs };
-    return { sigs, hash: sigHash(sigs), count: msgs.length, ...lastMsgInfo(last) };
-}
-
-function fmtIds(ids) {
-    const parts = [];
-    for (let i = 0; i < ids.length; i++) {
-        let j = i;
-        while (j + 1 < ids.length && ids[j + 1] === ids[j] + 1) j++;
-        parts.push(j > i ? `#${ids[i]}–#${ids[j]}` : `#${ids[i]}`);
-        i = j;
-    }
-    return parts.length > 3 ? `${parts.slice(0, 3).join(', ')} …` : parts.join(', ');
-}
-
-/** Human summary of what changed between two snapshots of the same chat. */
-function describeChanges(prev, cur) {
-    const A = prev.msgs, B = cur.msgs;
-    let p = 0;
-    while (p < A.length && p < B.length && A[p] === B[p]) p++;
-    let q = 0;
-    while (q < A.length - p && q < B.length - p && A[A.length - 1 - q] === B[B.length - 1 - q]) q++;
-    const aEnd = A.length - q, bEnd = B.length - q;
-    const pairs = Math.min(aEnd, bEnd) - p;
-
-    const out = [];
-    const edits = [];
-    const swipes = [];
-    for (let k = 0; k < pairs; k++) {
-        const i = p + k;
-        const [, aSw, aSid] = A[i].split('|').map(Number);
-        const [, bSw, bSid] = B[i].split('|').map(Number);
-        if (bSw > aSw && bSw > 1) swipes.push(`+${bSw - aSw} swipe ที่ #${i} (เลือก ${bSid + 1}/${bSw})`);
-        else if (bSw < aSw && aSw > 1) swipes.push(`ลบ swipe ที่ #${i} (เหลือ ${bSw})`);
-        else if (bSid !== aSid && bSw > 1) swipes.push(`เปลี่ยนไปใช้ swipe ${bSid + 1}/${bSw} ที่ #${i}`);
-        else edits.push(i);
-    }
-    if (bEnd - p > pairs) {
-        const from = p + pairs, to = bEnd - 1;
-        out.push(`+${to - from + 1} ข้อความ (${fmtIds(from === to ? [from] : [from, to]).replace(', ', '–')})`);
-    }
-    if (aEnd - p > pairs) {
-        const from = p + pairs, to = aEnd - 1;
-        out.push(`ลบ ${to - from + 1} ข้อความ (${fmtIds(from === to ? [from] : [from, to]).replace(', ', '–')})`);
-    }
-    out.push(...swipes);
-    if (edits.length) out.push(`แก้ ${fmtIds(edits)}`);
-    if (!out.length) out.push(prev.head !== cur.head ? 'ข้อมูลแชทเปลี่ยน (ไม่มีข้อความเปลี่ยน)' : 'ไม่มีอะไรเปลี่ยน');
-    return out;
-}
+// ---------------------------------------------------------------- message text & signatures (pure logic in lib.js)
 
 /** Signatures for a snapshot, rebuilding them (and its preview) for snapshots made before v1.3. */
 async function getSigs(meta) {
@@ -1022,7 +867,7 @@ function openModal(innerHtml) {
     vv?.addEventListener('resize', fit);
     vv?.addEventListener('scroll', fit);
     window.addEventListener('resize', fit);
-    const onKey = e => { if (e.key === 'Escape') close(); };
+    const onKey = e => { if (e.key === 'Escape' && !document.getElementById('cab_confirm')) close(); };
     document.addEventListener('keydown', onKey);
     function close() {
         DIAG.noteClose();
@@ -1039,6 +884,99 @@ function openModal(innerHtml) {
     wrap.addEventListener('click', e => { if (e.target === wrap && Date.now() - openedAt > 450) close(); });
     wrap.querySelector('.cab_close')?.addEventListener('click', close);
     return { wrap, close };
+}
+
+/**
+ * In-app confirmation sheet (replaces window.confirm, which misbehaves or blocks in iOS WKWebView /
+ * TauriTavern). Sits above #cab_modal without closing it, sizes to visualViewport, ignores backdrop
+ * clicks for 450 ms after opening, and intercepts Escape before the modal underneath.
+ */
+function confirmSheet(message, { title, okLabel, cancelLabel = 'ยกเลิก', danger = false } = {}) {
+    return new Promise(resolve => {
+        const prev = document.getElementById('cab_confirm');
+        if (prev) prev._cabFinish?.(false);
+
+        const wrap = document.createElement('div');
+        wrap.id = 'cab_confirm';
+        wrap.setAttribute('role', 'dialog');
+        wrap.setAttribute('aria-modal', 'true');
+
+        const dialog = document.createElement('div');
+        dialog.className = 'cab_confirm_dialog';
+
+        const head = document.createElement('div');
+        head.className = 'cab_head';
+        const heading = document.createElement('b');
+        heading.textContent = title || (danger ? 'ยืนยันการลบ' : 'ยืนยัน');
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'cab_close menu_button fa-solid fa-xmark';
+        closeBtn.title = 'ปิด';
+        closeBtn.setAttribute('aria-label', 'ปิด');
+        head.append(heading, closeBtn);
+
+        const body = document.createElement('div');
+        body.className = 'cab_confirm_body';
+        body.textContent = String(message ?? '');
+
+        const actions = document.createElement('div');
+        actions.className = 'cab_confirm_actions';
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'menu_button cab_confirm_cancel';
+        cancelBtn.textContent = cancelLabel;
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = `menu_button cab_confirm_ok ${danger ? 'cab_confirm_danger' : 'cab_confirm_primary'}`;
+        okBtn.textContent = okLabel || (danger ? 'ลบ' : 'ยืนยัน');
+        actions.append(cancelBtn, okBtn);
+
+        dialog.append(head, body, actions);
+        wrap.appendChild(dialog);
+        document.body.appendChild(wrap);
+
+        // Passive touchstart enables :active press feedback on iOS WebKit.
+        wrap.addEventListener('touchstart', () => {}, { passive: true });
+
+        const vv = window.visualViewport;
+        const fit = () => {
+            wrap.style.top = `${vv ? vv.offsetTop : 0}px`;
+            wrap.style.left = `${vv ? vv.offsetLeft : 0}px`;
+            wrap.style.width = `${vv ? vv.width : window.innerWidth}px`;
+            wrap.style.height = `${vv ? vv.height : window.innerHeight}px`;
+        };
+        fit();
+        vv?.addEventListener('resize', fit);
+        vv?.addEventListener('scroll', fit);
+        window.addEventListener('resize', fit);
+
+        let settled = false;
+        function finish(result) {
+            if (settled) return;
+            settled = true;
+            vv?.removeEventListener('resize', fit);
+            vv?.removeEventListener('scroll', fit);
+            window.removeEventListener('resize', fit);
+            document.removeEventListener('keydown', onKey, true);
+            wrap.remove();
+            resolve(!!result);
+        }
+        const onKey = e => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                finish(false);
+            }
+        };
+        document.addEventListener('keydown', onKey, true);
+        wrap._cabFinish = finish;
+
+        const openedAt = Date.now();
+        wrap.addEventListener('click', e => { if (e.target === wrap && Date.now() - openedAt > 450) finish(false); });
+        closeBtn.addEventListener('click', () => finish(false));
+        cancelBtn.addEventListener('click', () => finish(false));
+        okBtn.addEventListener('click', () => finish(true));
+    });
 }
 
 async function openBrowser(key) {
@@ -1170,7 +1108,7 @@ async function renderBrowser() {
             try { await fn(); } catch (e) { console.error(LOG, e); toast.err(String(e.message ?? e)); }
         };
         row.querySelector('.cab_restore')?.addEventListener('click', guard(async () => {
-            if (!confirm(`กู้คืน snapshot ${fmtTime(meta.ts)} (${meta.count} ข้อความ) เป็นไฟล์แชทใหม่?\nไฟล์แชทเดิมจะไม่ถูกแก้ไข`)) return;
+            if (!(await confirmSheet(`กู้คืน snapshot ${fmtTime(meta.ts)} (${meta.count} ข้อความ) เป็นไฟล์แชทใหม่?\nไฟล์แชทเดิมจะไม่ถูกแก้ไข`, { okLabel: 'กู้คืน' }))) return;
             await restoreAsNewChat(meta);
         }));
         row.querySelector('.cab_dl').addEventListener('click', guard(() => downloadSnapshot(meta)));
@@ -1190,7 +1128,7 @@ async function renderBrowser() {
         }));
         full.addEventListener('click', () => { full.hidden = true; pv.hidden = false; });
         row.querySelector('.cab_del').addEventListener('click', guard(async () => {
-            if (!confirm('ลบ snapshot นี้?')) return;
+            if (!(await confirmSheet('ลบ snapshot นี้?', { danger: true }))) return;
             await dbDelete([meta.id]);
             cloud.unsent = null; // an older snapshot may be the newest now: look at every chat again
             await renderBrowser();
@@ -1215,9 +1153,9 @@ async function renderBrowser() {
         btn.addEventListener('click', async () => {
             const size = fmtBytes(rows.reduce((a, m) => a + (m.size || 0), 0));
             const open = currentChatInfo()?.key === browserKey;
-            if (!confirm(`ลบ backup ทั้งหมดของ "${chat?.label ?? ''} — ${chat?.chatId ?? ''}" (${rows.length} snapshots, ${size})?\n\n`
+            if (!(await confirmSheet(`ลบ backup ทั้งหมดของ "${chat?.label ?? ''} — ${chat?.chatId ?? ''}" (${rows.length} snapshots, ${size})?\n\n`
                 + 'ลบเฉพาะ backup ในเบราว์เซอร์นี้ ตัวแชทบนเซิร์ฟเวอร์และไฟล์บน Dropbox ไม่ถูกแตะ และกู้ backup ที่ลบแล้วคืนไม่ได้'
-                + (open ? '\n\nแชทนี้เปิดอยู่ จะเริ่ม backup ใหม่ภายในไม่กี่นาที' : ''))) return;
+                + (open ? '\n\nแชทนี้เปิดอยู่ จะเริ่ม backup ใหม่ภายในไม่กี่นาที' : ''), { danger: true }))) return;
             try {
                 const n = await deleteBackupsOf([browserKey]);
                 toast.ok(`ลบ ${n} snapshots แล้ว`);
@@ -1767,12 +1705,12 @@ async function showAttention() {
                     (now >= peak.count * 0.6 ? toast.ok : toast.warn)(`โหลดใหม่แล้ว ได้ ${now} ข้อความ`, 'Chat Backup');
                 } },
                 canRestore && { label: `กู้คืนฉบับ ${peak.count} ข้อความ`, primary: true, run: async () => {
-                    if (!confirm(`กู้คืน backup ${fmtTime(peak.ts)} (${peak.count} ข้อความ) เป็นไฟล์แชทใหม่?\nไฟล์แชทปัจจุบันจะไม่ถูกแก้ไข`)) return false;
+                    if (!(await confirmSheet(`กู้คืน backup ${fmtTime(peak.ts)} (${peak.count} ข้อความ) เป็นไฟล์แชทใหม่?\nไฟล์แชทปัจจุบันจะไม่ถูกแก้ไข`, { okLabel: 'กู้คืน' }))) return false;
                     await restoreAsNewChat(peak);
                 } },
                 { label: 'เลือก backup เอง', run: () => { openBrowser(info.key); return 'keep'; } },
                 { label: 'ตั้งใจลบเอง', run: async () => {
-                    if (!confirm(`ยืนยันว่าลบข้อความเองโดยตั้งใจ?\nแชท ${count} ข้อความนี้จะเป็นฉบับหลัก${dbxConnected() ? ' และจะส่งทับไฟล์บน Dropbox' : ''} — backup เดิมยังอยู่ในรายการ`)) return false;
+                    if (!(await confirmSheet(`ยืนยันว่าลบข้อความเองโดยตั้งใจ?\nแชท ${count} ข้อความนี้จะเป็นฉบับหลัก${dbxConnected() ? ' และจะส่งทับไฟล์บน Dropbox' : ''} — backup เดิมยังอยู่ในรายการ`, { okLabel: 'ยืนยัน' }))) return false;
                     await ackShrink(info.key);
                     if (dbxConnected()) await cloudTick({ ignoreGap: true, force: true, forceKeys: [info.key] });
                     toast.ok('ตั้งแชทนี้เป็นฉบับหลักแล้ว', 'Chat Backup');
@@ -1802,7 +1740,7 @@ async function showAttention() {
                     return 'keep';
                 } },
                 { label: 'ส่งทับ Dropbox', run: async () => {
-                    if (!confirm('ส่งแชทในเครื่องทับไฟล์บน Dropbox?')) return false;
+                    if (!(await confirmSheet('ส่งแชทในเครื่องทับไฟล์บน Dropbox?', { okLabel: 'ส่งทับ', danger: true }))) return false;
                     await ackShrink(info.key);
                     await cloudTick({ ignoreGap: true, force: true, forceKeys: [info.key] });
                     if (cloud.error) throw new Error(cloud.error);
@@ -2236,7 +2174,7 @@ async function reloadWithFreshFiles() {
         await flush();
         // cache: 'reload' fetches from the server and overwrites the browser's cached copy,
         // so the page reload below picks up the new files.
-        await Promise.all(['index.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
+        await Promise.all(['index.js', 'lib.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
             fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
     } finally {
         location.reload();
@@ -2301,28 +2239,6 @@ function pendingVerifier() {
 }
 
 const dbxConnected = () => !!(dbxSettings().refreshToken && dbxSettings().appKey);
-
-/** Dropbox-API-Arg is an HTTP header: JSON with every non-ASCII char as \uXXXX. */
-function dbxArg(obj) {
-    return JSON.stringify(obj).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
-}
-
-// Path segments: percent-encode only what Dropbox or file systems dislike, so names stay readable.
-function dbxSeg(t) {
-    return String(t).replace(/[%\/\\<>:"|?*\u0000-\u001f]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))
-        .replace(/[. ]$/, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-}
-function dbxUnseg(t) {
-    return String(t).replace(/%([0-9A-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-}
-function dbxPathOf(m) {
-    const entity = m.type === 'group' ? m.groupId : m.avatar;
-    return `/${m.type === 'group' ? 'group' : 'character'}/${dbxSeg(entity)}/${dbxSeg(m.chatId)}.jsonl`;
-}
-/** Marker left when a chat is deleted, so the other devices delete it too: /deleted/<type>/<entity>/<chat>.json */
-function dbxTombPathOf(m) {
-    return `/deleted${dbxPathOf(m).replace(/\.jsonl$/, '.json')}`;
-}
 
 function b64url(bytes) {
     let bin = '';
@@ -2920,7 +2836,7 @@ function wireDbxPanel() {
         await cloudTick({ ignoreGap: true });
         if (cloud.withheld.length) {
             const list = cloud.withheld.map(w => `• ${w.label}: ${w.why}`).join('\n');
-            if (confirm(`แชทเหล่านี้ไม่ได้ส่ง เพราะดูเหมือนข้อความหายไป:\n${list}\n\nส่งทับไฟล์บน Dropbox เลยไหม? (Dropbox เก็บประวัติเวอร์ชันเดิมไว้ให้กู้ได้ประมาณ 30 วัน)`)) {
+            if (await confirmSheet(`แชทเหล่านี้ไม่ได้ส่ง เพราะดูเหมือนข้อความหายไป:\n${list}\n\nส่งทับไฟล์บน Dropbox เลยไหม? (Dropbox เก็บประวัติเวอร์ชันเดิมไว้ให้กู้ได้ประมาณ 30 วัน)`, { okLabel: 'ส่งทับ', danger: true })) {
                 await cloudTick({ ignoreGap: true, force: true, forceKeys: cloud.withheld.map(w => w.key) });
             }
         }
@@ -2929,7 +2845,7 @@ function wireDbxPanel() {
     }));
 
     $('cab_dbx_pull').addEventListener('click', run($('cab_dbx_pull'), async () => {
-        if (!confirm('ดึงไฟล์แชททั้งหมดจาก Dropbox กลับมาเป็น snapshot ในเครื่องนี้?\n(แชทบนเซิร์ฟเวอร์ไม่ถูกแก้ — กู้คืนเองได้จากรายการ backup)')) return;
+        if (!(await confirmSheet('ดึงไฟล์แชททั้งหมดจาก Dropbox กลับมาเป็น snapshot ในเครื่องนี้?\n(แชทบนเซิร์ฟเวอร์ไม่ถูกแก้ — กู้คืนเองได้จากรายการ backup)', { okLabel: 'ดึงจาก Dropbox' }))) return;
         try {
             const r = await cloudPull(t => { cloud.progress = t; renderDbxStatus(); });
             toast.ok(`ได้ ${r.added} snapshot จาก ${r.total} ไฟล์${r.skipped ? ` · ข้าม ${r.skipped} (มีอยู่แล้วหรืออ่านไม่ได้)` : ''}`, 'ดึงจาก Dropbox');
@@ -2940,7 +2856,7 @@ function wireDbxPanel() {
     }));
 
     $('cab_dbx_disconnect').addEventListener('click', run($('cab_dbx_disconnect'), async () => {
-        if (!confirm('ยกเลิกการเชื่อมต่อ Dropbox?\n(ไฟล์ที่ส่งไปแล้วยังอยู่ใน Dropbox)')) return;
+        if (!(await confirmSheet('ยกเลิกการเชื่อมต่อ Dropbox?\n(ไฟล์ที่ส่งไปแล้วยังอยู่ใน Dropbox)', { title: 'ยกเลิกการเชื่อมต่อ', okLabel: 'ยกเลิกการเชื่อมต่อ', danger: true }))) return;
         try { await dbxFetch(`${DBX_API}/2/auth/token/revoke`, { method: 'POST' }, false); } catch { /* token may already be dead */ }
         d.refreshToken = '';
         d.pendingVerifier = '';
@@ -3031,112 +2947,6 @@ function setSyncBase(key, rec) {
         if (rec) all[key] = rec; else delete all[key];
         lsWriteJson(syncStoreKey(), all);
     } catch { /* storage unavailable: every sync just compares contents again */ }
-}
-
-/** Same layout as msgSig (so describeChanges can read it), but from content only. */
-function syncMsgKey(m) {
-    return syncMsgKeyWith(m, hash(String(m?.mes ?? '')));
-}
-
-/** syncMsgKey with the message text's hash already made (captureNow has it from msgSig). */
-function syncMsgKeyWith(m, mesHash) {
-    const sw = Array.isArray(m?.swipes) ? m.swipes.map(x => String(x ?? '')) : null;
-    const sid = sw ? Number(m?.swipe_id) || 0 : 0;
-    const body = JSON.stringify([String(m?.name ?? ''), !!m?.is_user, !!m?.is_system, String(m?.mes ?? ''), sw, sid]);
-    return `${mesHash}|${sw ? sw.length : 0}|${sid}|${hash(body)}`;
-}
-
-function parseJsonl(text) {
-    const out = [];
-    for (const line of String(text).split('\n')) {
-        if (!line.trim()) continue;
-        try { out.push(JSON.parse(line)); } catch { /* skip a broken line, as ST does */ }
-    }
-    return out;
-}
-
-const toJsonl = arr => arr.map(x => JSON.stringify(x)).join('\n');
-
-/** Snapshot hash of a JSONL text ('' when it can't be read), to recognise this browser's own uploads. */
-function jsonlHash(text) {
-    try { return deriveFromJsonl(text).hash; } catch { return ''; }
-}
-
-/** Header + messages of a chat, with content signatures. */
-function chatState(arr) {
-    const list = Array.isArray(arr) ? arr.filter(x => x && typeof x === 'object') : [];
-    const head = list.length && !('mes' in list[0]) ? list[0] : null;
-    const msgs = head ? list.slice(1) : list;
-    const keys = msgs.map(syncMsgKey);
-    return { head, msgs, keys, sig: hash(keys.join('\n')), meta: metaSig(head), mk: metaKeySigs(head), count: msgs.length };
-}
-
-// Chat metadata keys that differ per server or per load and say nothing about the chat.
-const META_VOLATILE = ['integrity', 'tainted', 'lastInContextMessageId'];
-
-function stableJson(v) {
-    if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
-    if (v && typeof v === 'object') return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
-    return JSON.stringify(v) ?? 'null';
-}
-
-/** Signature of a chat's metadata; null when the file has no header (unknown, never a difference). */
-function metaSig(head) {
-    if (!head) return null;
-    const m = { ...(head.chat_metadata ?? {}) };
-    for (const k of META_VOLATILE) delete m[k];
-    return hash(stableJson(m));
-}
-
-const metaEq = (a, b) => a == null || b == null || a === b;
-
-/** Signature of each chat metadata key (volatile ones left out); null when the file has no header. */
-function metaKeySigs(head) {
-    if (!head) return null;
-    const out = {};
-    for (const [k, v] of Object.entries(head.chat_metadata ?? {})) {
-        if (!META_VOLATILE.includes(k)) out[k] = hash(stableJson(v));
-    }
-    return out;
-}
-
-/**
- * Chat metadata when both sides changed it since the last match. With the last match's key
- * signatures (`baseKeys`) it is a per-key three-way merge: a key changed or REMOVED on one side
- * only keeps that side's change, so a key removed here (e.g. a Chat Lore link) doesn't come back
- * from Dropbox. A key both sides changed goes to Dropbox. Without them: this side's keys that
- * Dropbox lacks are kept, Dropbox wins on keys both have.
- */
-function mergeChatMeta(localMeta, remoteMeta, baseKeys) {
-    const local = localMeta ?? {}, remote = remoteMeta ?? {};
-    const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-    if (!baseKeys || typeof baseKeys !== 'object') return { ...local, ...remote };
-    const out = {};
-    const sig = (o, k) => (has(o, k) ? hash(stableJson(o[k])) : undefined);
-    for (const k of new Set([...Object.keys(local), ...Object.keys(remote)])) {
-        let side;
-        if (META_VOLATILE.includes(k)) side = has(remote, k) ? remote : local;
-        else {
-            const l = sig(local, k), r = sig(remote, k), b = baseKeys[k];
-            side = l === r || r === b ? local : remote;
-        }
-        if (has(side, k)) out[k] = side[k];
-    }
-    return out;
-}
-
-/** True when b is a continued from a: same messages, then more (b may also have more swipes on a's last). */
-function isAncestor(a, b) {
-    const n = a.count;
-    if (n > b.count) return false;
-    if (n === 0) return true;
-    for (let i = 0; i < n - 1; i++) if (a.keys[i] !== b.keys[i]) return false;
-    if (a.keys[n - 1] === b.keys[n - 1]) return true;
-    const x = a.msgs[n - 1], y = b.msgs[n - 1];
-    if (String(x?.name ?? '') !== String(y?.name ?? '') || !!x?.is_user !== !!y?.is_user) return false;
-    const swipesOf = m => (Array.isArray(m.swipes) && m.swipes.length ? m.swipes : [m.mes ?? '']).map(t => String(t ?? ''));
-    const xs = swipesOf(x), ys = swipesOf(y);
-    return xs.length <= ys.length && xs.every((t, i) => ys[i].startsWith(t));
 }
 
 /** The chat on this server that a Dropbox file belongs to. */
@@ -3278,29 +3088,18 @@ async function syncClassify(f, t, { keepData = false } = {}) {
         ? { ...item, kind, _prefetched: { remoteText, remote, localArr, local } }
         : { ...item, kind });
 
-    if (!local.count) {
-        if (base && !base.skipped) return { ...item, kind: 'gone' };
-        const since = Number(dbxSettings().syncSince) || 0;
-        const kind = !base && since && (Date.parse(f.server_modified) || 0) >= since ? 'create' : 'new';
-        return kind === 'create' ? autoItem(kind) : { ...item, kind };
+    const decision = classifyChatSync({
+        local, remote, base,
+        syncSince: dbxSettings().syncSince,
+        serverModifiedMs: Date.parse(f.server_modified) || 0,
+    });
+    if (decision === 'agree') return agree();
+    if (decision === 'create' || decision === 'push' || decision === 'meta' || decision === 'forward' || decision === 'changed') {
+        return autoItem(decision);
     }
-    if (local.sig === remote.sig) {
-        if (metaEq(local.meta, remote.meta)) return agree();
-        // Same messages, different chat metadata (memory, variables… kept by extensions).
-        // Only this side changed it (a Chat Lore link removed, an extension's data…). Nothing
-        // else uploads a header-only change of a chat that isn't open, so send it now.
-        if (base && !base.skipped && base.meta === remote.meta) return autoItem('push');
-        return autoItem('meta');
+    if (decision === 'gone' || decision === 'new' || decision === 'shorter') {
+        return { ...item, kind: decision };
     }
-    // Unchanged here since we last matched: whatever Dropbox has now is the other side's
-    // doing — including deleted messages, which the prefix tests below can't tell apart.
-    if (base && !base.skipped && base.sig === local.sig) {
-        if (isAncestor(local, remote)) return autoItem('forward');
-        const kind = local.count >= 6 && remote.count < local.count * 0.6 ? 'shorter' : 'changed';
-        return kind === 'changed' ? autoItem(kind) : { ...item, kind };
-    }
-    if (isAncestor(remote, local)) return agree(); // only this side moved on; the upload sends it
-    if (isAncestor(local, remote)) return autoItem('forward');
     // Exactly what this browser once uploaded? Then the server copy grew out of it.
     const rHash = jsonlHash(remoteText);
     if (rHash && (await dbMetaByKey(t.key)).some(m => m.hash === rHash)) return agree();
@@ -3903,12 +3702,8 @@ async function pruneMarkersBatch(entries, prune, onRemoved) {
 
 /** Parse a Dropbox file entry if it is a chat (.jsonl) or chat deletion marker (/deleted/…/*.json). */
 function parseChatEntry(f) {
-    const parts = String(f?.path_display || f?.path_lower || '').split('/').filter(Boolean);
-    const tomb = parts[0] === 'deleted';
-    if (tomb) parts.shift();
-    if (parts.length !== 3 || !['character', 'group'].includes(parts[0])) return null;
-    if (!(tomb ? /\.json$/i : /\.jsonl$/i).test(parts[2])) return null;
-    return { tomb, t: syncTargetOf(parts[0], dbxUnseg(parts[1]), dbxUnseg(parts[2].replace(/\.jsonl?$/i, ''))) };
+    const p = parseChatPath(f?.path_display || f?.path_lower || '');
+    return p ? { tomb: p.tomb, t: syncTargetOf(p.type, p.owner, p.chatId) } : null;
 }
 
 /**
@@ -4139,7 +3934,7 @@ async function removeOrphanChats() {
     const list = sync.orphans || [];
     if (!list.length) return;
     const lines = list.slice(0, 15).map(({ t }) => `• ${t.label} — ${t.chatId}`).join('\n');
-    if (!confirm(`ลบ ${list.length} แชทนี้ออกจาก Dropbox?\n${lines}${list.length > 15 ? '\n…' : ''}\n\nเครื่องอื่นที่ยังมีตัวละครและแชทนี้จะลบตามตอนซิงค์ (ถ้าที่นั่นแก้แชทไว้ จะถามก่อน) Dropbox เก็บไฟล์ที่ลบไว้ให้กู้ได้ประมาณ 30 วัน`)) return;
+    if (!(await confirmSheet(`ลบ ${list.length} แชทนี้ออกจาก Dropbox?\n${lines}${list.length > 15 ? '\n…' : ''}\n\nเครื่องอื่นที่ยังมีตัวละครและแชทนี้จะลบตามตอนซิงค์ (ถ้าที่นั่นแก้แชทไว้ จะถามก่อน) Dropbox เก็บไฟล์ที่ลบไว้ให้กู้ได้ประมาณ 30 วัน`, { danger: true }))) return;
     const failed = [];
     const r = await withCloudLock(async () => {
         for (const { t, path } of list) {
@@ -4217,42 +4012,11 @@ const syncRetryDue = () => !!sync.retryAt && Date.now() >= sync.retryAt;
  * (in which case the caller runs a full syncPull).
  */
 function parseDeltaChatEntries(allEntries) {
-    const byPath = new Map();
-    for (const e of allEntries) {
-        if (!e || e['.tag'] === 'folder') continue;
-        const p = String(e.path_lower || e.path_display || '').toLowerCase();
-        if (p) byPath.set(p, e);
-    }
-    const chatFiles = new Map(); // key -> { f, tomb: false, t }
-    const chatTombs = new Map(); // key -> { f, tomb: true, t }
-    const deleted = [];
-    for (const e of byPath.values()) {
-        if (e['.tag'] === 'file') {
-            if (watch.ownRevs.has(e.rev)) continue;
-            const parsed = parseChatEntry(e);
-            if (!parsed) return null; // card, preset, lorebook, persona, QR, regex, CP… -> full sync
-            if (!parsed.tomb && parsed.t.missing) return null; // character missing -> let full sync fetch card first
-            if (parsed.tomb) chatTombs.set(parsed.t.key, { f: e, tomb: true, t: parsed.t });
-            else chatFiles.set(parsed.t.key, { f: e, tomb: false, t: parsed.t });
-        } else if (e['.tag'] === 'deleted') {
-            const p = String(e.path_lower || '').toLowerCase();
-            if (watch.ownGone.has(p)) continue;
-            deleted.push(e);
-        }
-    }
-    // Same chat key appearing as both file and tomb in one delta: let full sync resolve.
-    for (const k of chatTombs.keys()) if (chatFiles.has(k)) return null;
-    // Every remote deletion must pair with a tomb (chat deleted) or restored chat file in this delta.
-    for (const e of deleted) {
-        const parsed = parseChatEntry(e);
-        if (!parsed) return null;
-        if (parsed.tomb) { if (!chatFiles.has(parsed.t.key)) return null; }
-        else { if (!chatTombs.has(parsed.t.key)) return null; }
-    }
-    const list = [...chatFiles.values(), ...chatTombs.values()];
-    if (!list.length) return [];
-    const modified = x => Date.parse(x.f.server_modified) || 0;
-    return list.sort((a, b) => modified(b) - modified(a));
+    return filterDeltaChatEntries(allEntries, {
+        ownRevs: watch.ownRevs,
+        ownGone: watch.ownGone,
+        resolveTarget: syncTargetOf,
+    });
 }
 
 /** Fast path for syncCheck: apply only the chat files / deletion markers returned by list_folder/continue. */
@@ -4924,35 +4688,35 @@ function showSyncDecisions() {
                     const fresh = (await localItemsOf(item.item.type)).get(item.t.key);
                     if (!fresh) throw new Error('ไม่มีในเครื่องนี้แล้ว');
                     if (a === 'idellocal') {
-                        if (!confirm(`ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`)) return;
+                        if (!(await confirmSheet(`ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`, { danger: true }))) return;
                         await deleteItemLocally(fresh);
                         setItemBaseWritten(item.t.key, { deleted: true, rev: item.rev, byUser: true });
                     } else {
                         await keepDeletedItem(fresh);
                     }
                 } else if (a === 'iremote') {
-                    if (!confirm(`ใช้ฉบับ Dropbox แทน "${item.t.label}" ในเครื่องนี้?`)) return;
+                    if (!(await confirmSheet(`ใช้ฉบับ Dropbox แทน "${item.t.label}" ในเครื่องนี้?`, { okLabel: 'ใช้ฉบับ Dropbox' }))) return;
                     await resolveItem(item, 'remote');
                 } else if (a === 'ilocal') {
-                    if (!confirm(`ส่งฉบับในเครื่องของ "${item.t.label}" ทับใน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป`)) return;
+                    if (!(await confirmSheet(`ส่งฉบับในเครื่องของ "${item.t.label}" ทับใน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป`, { okLabel: 'ส่งทับ' }))) return;
                     await resolveItem(item, 'local');
                 } else if (a === 'iboth') {
                     const copy = await resolveItem(item, 'both');
                     toast.ok(`บันทึกฉบับ Dropbox เป็น preset "${copy}" แล้ว`, 'ซิงค์');
                 } else if (a === 'remote') {
-                    if (item.local.count && !confirm(`เขียนฉบับ Dropbox (${item.remote.count} ข้อความ) ทับแชท "${item.t.chatId}" ในเครื่องนี้ (${item.local.count} ข้อความ)?\nฉบับในเครื่องจะเก็บไว้ในรายการ backup`)) return;
+                    if (item.local.count && !(await confirmSheet(`เขียนฉบับ Dropbox (${item.remote.count} ข้อความ) ทับแชท "${item.t.chatId}" ในเครื่องนี้ (${item.local.count} ข้อความ)?\nฉบับในเครื่องจะเก็บไว้ในรายการ backup`, { okLabel: 'ใช้ฉบับ Dropbox' }))) return;
                     await syncUseRemote(item);
                 } else if (a === 'local') {
-                    if (!confirm(`ส่งฉบับในเครื่อง (${item.local.count} ข้อความ) ทับไฟล์บน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป (Dropbox เก็บเวอร์ชันเดิมไว้ประมาณ 30 วัน)`)) return;
+                    if (!(await confirmSheet(`ส่งฉบับในเครื่อง (${item.local.count} ข้อความ) ทับไฟล์บน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป (Dropbox เก็บเวอร์ชันเดิมไว้ประมาณ 30 วัน)`, { okLabel: 'ส่งทับ' }))) return;
                     await syncUseLocal(item);
                 } else if (a === 'both') {
                     const copy = await syncKeepBoth(item);
                     toast.ok(`บันทึกฉบับ Dropbox เป็นแชท "${copy.chatId}"`, 'ซิงค์');
                 } else if (a === 'purge') {
-                    if (!confirm(`ลบแชท "${item.t.chatId}" ออกจาก Dropbox?\nเครื่องอื่นจะลบตามตอนซิงค์ (ถ้าที่นั่นไม่ได้แก้แชทนี้ ถ้าแก้จะถามก่อน)`)) return;
+                    if (!(await confirmSheet(`ลบแชท "${item.t.chatId}" ออกจาก Dropbox?\nเครื่องอื่นจะลบตามตอนซิงค์ (ถ้าที่นั่นไม่ได้แก้แชทนี้ ถ้าแก้จะถามก่อน)`, { danger: true }))) return;
                     await syncDeleteEverywhere(item.t);
                 } else if (a === 'dellocal') {
-                    if (!confirm(`ลบแชท "${item.t.chatId}" (${item.local.count} ข้อความ) ในเครื่องนี้ด้วย?\nฉบับนี้จะเก็บไว้ในรายการ backup`)) return;
+                    if (!(await confirmSheet(`ลบแชท "${item.t.chatId}" (${item.local.count} ข้อความ) ในเครื่องนี้ด้วย?\nฉบับนี้จะเก็บไว้ในรายการ backup`, { danger: true }))) return;
                     await syncDeleteLocal(item);
                 } else if (a === 'keep') {
                     await syncKeepDeleted(item);
@@ -4967,7 +4731,7 @@ function showSyncDecisions() {
                 if (btn.dataset.bulk === 'bdelall' || btn.dataset.bulk === 'bgetall') {
                     const del = btn.dataset.bulk === 'bdelall';
                     const list = sync.decisions.filter(x => x.kind === 'itemback');
-                    if (!del && !confirm(`นำ ${list.length} รายการนี้กลับมาในเครื่องนี้?\n${list.map(x => x.t.label).join('\n')}`)) return;
+                    if (!del && !(await confirmSheet(`นำ ${list.length} รายการนี้กลับมาในเครื่องนี้?\n${list.map(x => x.t.label).join('\n')}`, { okLabel: 'นำกลับมา' }))) return;
                     for (let i = 0; i < list.length; i++) {
                         btn.textContent = `${del ? 'กำลังลบ' : 'กำลังนำกลับมา'} ${i + 1}/${list.length}…`;
                         const x = list[i];
@@ -4981,7 +4745,7 @@ function showSyncDecisions() {
                 if (btn.dataset.bulk === 'ikeepall' || btn.dataset.bulk === 'idelall') {
                     const del = btn.dataset.bulk === 'idelall';
                     const list = sync.decisions.filter(x => x.kind === 'itemdel');
-                    if (del && !confirm(`ลบ ${list.length} รายการนี้ในเครื่องนี้ด้วย?\n${list.map(x => x.t.label).join('\n')}`)) return;
+                    if (del && !(await confirmSheet(`ลบ ${list.length} รายการนี้ในเครื่องนี้ด้วย?\n${list.map(x => x.t.label).join('\n')}`, { danger: true }))) return;
                     for (let i = 0; i < list.length; i++) {
                         btn.textContent = `${del ? 'กำลังลบ' : 'กำลังเก็บ'} ${i + 1}/${list.length}…`;
                         const x = list[i];
@@ -4995,7 +4759,7 @@ function showSyncDecisions() {
                 }
                 if (btn.dataset.bulk === 'purge') {
                     const gone = sync.decisions.filter(x => x.kind === 'new' || x.kind === 'gone');
-                    if (!confirm(`ลบ ${gone.length} แชทที่ไม่มีในเครื่องนี้ ออกจาก Dropbox?\nเครื่องอื่นจะลบตามตอนซิงค์ (ถ้าที่นั่นไม่ได้แก้แชทนั้น ถ้าแก้จะถามก่อน)`)) return;
+                    if (!(await confirmSheet(`ลบ ${gone.length} แชทที่ไม่มีในเครื่องนี้ ออกจาก Dropbox?\nเครื่องอื่นจะลบตามตอนซิงค์ (ถ้าที่นั่นไม่ได้แก้แชทนั้น ถ้าแก้จะถามก่อน)`, { danger: true }))) return;
                     for (let i = 0; i < gone.length; i++) {
                         btn.textContent = `กำลังลบ ${i + 1}/${gone.length}…`;
                         await syncDeleteEverywhere(gone[i].t);
@@ -5005,7 +4769,7 @@ function showSyncDecisions() {
                 }
                 const list = sync.decisions.filter(x => x.kind === 'new');
                 if (btn.dataset.bulk === 'skip') { list.forEach(x => { syncSkip(x); done(x); }); return; }
-                if (!confirm(`สร้าง ${list.length} แชทจาก Dropbox ในเครื่องนี้?`)) return;
+                if (!(await confirmSheet(`สร้าง ${list.length} แชทจาก Dropbox ในเครื่องนี้?`, { okLabel: 'สร้างแชท' }))) return;
                 for (let i = 0; i < list.length; i++) {
                     btn.textContent = `กำลังสร้าง ${i + 1}/${list.length}…`;
                     await syncUseRemote(list[i]);
@@ -5197,26 +4961,6 @@ function localPresets() {
     return out;
 }
 
-/**
- * Drop empty values (undefined, null, "", false, [], {}) so that SillyTavern filling in
- * defaults when it re-saves a card or preset doesn't count as a change.
- */
-function lean(v) {
-    if (Array.isArray(v)) return v.map(lean);
-    if (v && typeof v === 'object') {
-        const out = {};
-        for (const [k, x] of Object.entries(v)) {
-            const y = lean(x);
-            if (y === undefined || y === null || y === '' || y === false) continue;
-            if (Array.isArray(y) && !y.length) continue;
-            if (y && typeof y === 'object' && !Array.isArray(y) && !Object.keys(y).length) continue;
-            out[k] = y;
-        }
-        return out;
-    }
-    return v;
-}
-
 function presetHash(obj) {
     let h = presetHashCache.get(obj);
     if (!h) { h = hash(stableJson(lean(obj))); presetHashCache.set(obj, h); }
@@ -5252,15 +4996,6 @@ function localCards() {
     const now = Date.now();
     for (const [a, at] of cardsGoing) if ((listed.size && !listed.has(a)) || now - at > CARD_GOING_MS) cardsGoing.delete(a);
     return out;
-}
-
-/** Hash of a card's content (its "data"), the same whether read from ST or from an exported PNG. */
-function cardDataHash(card) {
-    const raw = card?.data ?? card ?? {};
-    const data = raw?.extensions && 'fav' in raw.extensions
-        ? { ...raw, extensions: { ...raw.extensions, fav: undefined } } // per-user, cleared on export
-        : raw;
-    return hash(stableJson(lean(data)));
 }
 
 async function localCardHash(item) {
@@ -5312,16 +5047,7 @@ function localPersonas() {
     return out;
 }
 
-// A persona's hash covers its picture too (before 2.10.3 it didn't, so a picture changed or
-// added after the persona was first sent never travelled). The prefix tells the two apart.
-const PERSONA_HASH_V = 'p2:';
-const isPersonaHashV2 = h => typeof h === 'string' && h.startsWith(PERSONA_HASH_V);
-const personaHashV1 = obj => hash(stableJson(lean({ name: obj?.name, descriptor: obj?.descriptor })));
-const personaHash = (obj, imgHash) => PERSONA_HASH_V + hash(stableJson(lean({ name: obj?.name, descriptor: obj?.descriptor, img: imgHash ?? null })));
 const PERSONA_IMG_MAX = 8_000_000;
-const isImageDataUrl = v => typeof v === 'string' && v.startsWith('data:image/');
-/** The hash of a persona file's picture as it is in Dropbox. */
-const remotePersonaHash = obj => personaHash(obj, isImageDataUrl(obj?.image) ? hash(obj.image) : null);
 
 // Lorebooks are edited in place by ST's editor, so their hash is never cached by object.
 const itemHash = async item => (item.type === 'preset' ? presetHash(item.obj)
@@ -6935,7 +6661,7 @@ function wirePockyPanel() {
         imp.classList.remove('disabled'); del.classList.remove('disabled');
     };
     imp.addEventListener('click', run(async () => {
-        if (!confirm('นำเข้า backup ล่าสุดของแต่ละแชท และจุดคืนค่าที่ตั้งชื่อไว้ จาก Pocky?\n(ประวัติอัตโนมัติอื่น ๆ จะไม่นำเข้า)')) return;
+        if (!(await confirmSheet('นำเข้า backup ล่าสุดของแต่ละแชท และจุดคืนค่าที่ตั้งชื่อไว้ จาก Pocky?\n(ประวัติอัตโนมัติอื่น ๆ จะไม่นำเข้า)', { okLabel: 'นำเข้า' }))) return;
         await flush();
         const { added, skipped } = await importFromPocky(t => { info.textContent = t; });
         toast.ok(`นำเข้า ${added} snapshot${skipped ? ` · ข้าม ${skipped} (ซ้ำหรือว่าง)` : ''}`, 'นำเข้าจาก Pocky');
@@ -6943,8 +6669,8 @@ function wirePockyPanel() {
         updateIndicator();
     }));
     del.addEventListener('click', run(async () => {
-        if (pockyStillInstalled() && !confirm('Pocky ยังติดตั้งอยู่ ถ้าลบตอนนี้ มันจะเริ่มเก็บข้อมูลใหม่อีก ควรถอนการติดตั้ง Pocky ก่อน\n\nลบต่อเลยไหม?')) return;
-        if (!confirm('ลบฐานข้อมูลของ Pocky ทั้งหมดในเบราว์เซอร์นี้?\n\nสิ่งที่ยังไม่ได้นำเข้าจะหายถาวร — backup ของ Chat Auto Backup ไม่ได้รับผลกระทบ')) return;
+        if (pockyStillInstalled() && !(await confirmSheet('Pocky ยังติดตั้งอยู่ ถ้าลบตอนนี้ มันจะเริ่มเก็บข้อมูลใหม่อีก ควรถอนการติดตั้ง Pocky ก่อน\n\nลบต่อเลยไหม?', { okLabel: 'ลบต่อ', danger: true }))) return;
+        if (!(await confirmSheet('ลบฐานข้อมูลของ Pocky ทั้งหมดในเบราว์เซอร์นี้?\n\nสิ่งที่ยังไม่ได้นำเข้าจะหายถาวร — backup ของ Chat Auto Backup ไม่ได้รับผลกระทบ', { danger: true }))) return;
         const before = await storageUsed();
         info.textContent = 'กำลังลบ…';
         await deletePockyDb();
