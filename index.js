@@ -12,14 +12,15 @@ import { installThemePalette } from './theme-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
 const MODULE = 'chat_autobackup';
 const DB_NAME = 'ST_ChatAutoBackup';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const META = 'meta';
 const PAYLOAD = 'payload';
 const SIGS = 'sigs';        // per-snapshot message signatures, used to describe what changed
+const CACHE = 'cache';      // persisted card/persona fingerprint hashes (avoids full re-reads on cold start)
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const PREVIEW_LEN = 200;
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.14.0'; // keep in sync with manifest.json
+const VERSION = '2.15.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -169,6 +170,23 @@ function lsWriteJson(key, val) {
     localStorage.setItem(key, JSON.stringify(val));
 }
 
+/** Run `fn(item, index)` over `items` with at most `limit` in flight at once. */
+async function runPool(items, limit, fn) {
+    const arr = Array.isArray(items) ? items : [...items];
+    if (!arr.length) return [];
+    const results = new Array(arr.length);
+    let next = 0;
+    const workers = Array.from({ length: Math.min(limit, arr.length) }, async () => {
+        for (;;) {
+            const idx = next++;
+            if (idx >= arr.length) break;
+            results[idx] = await fn(arr[idx], idx);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
 // ---------------------------------------------------------------- compression
 
 const canGzip = typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined';
@@ -246,6 +264,9 @@ function db() {
             }
             if (!d.objectStoreNames.contains(SIGS)) {
                 d.createObjectStore(SIGS, { keyPath: 'id' });
+            }
+            if (!d.objectStoreNames.contains(CACHE)) {
+                d.createObjectStore(CACHE, { keyPath: 'k' });
             }
         };
         req.onblocked = () => toast.warn('มีแท็บ SillyTavern อื่นที่ยังใช้ extension เวอร์ชันเก่าอยู่ — ปิดหรือรีเฟรชแท็บนั้นก่อน');
@@ -374,6 +395,37 @@ async function dbClearAll() {
     return withDb(async d => {
         const tx = d.transaction([META, PAYLOAD, SIGS], 'readwrite');
         for (const name of [META, PAYLOAD, SIGS]) tx.objectStore(name).clear();
+        await txDone(tx);
+    });
+}
+
+async function dbAllCache() {
+    return withDb(async d => {
+        if (!d.objectStoreNames.contains(CACHE)) return [];
+        const tx = d.transaction(CACHE, 'readonly');
+        return await reqP(tx.objectStore(CACHE).getAll());
+    });
+}
+
+async function dbPutCacheMany(entries) {
+    if (!entries.length) return;
+    return withDb(async d => {
+        if (!d.objectStoreNames.contains(CACHE)) return;
+        const tx = d.transaction(CACHE, 'readwrite');
+        const store = tx.objectStore(CACHE);
+        for (const rec of entries) store.put(rec);
+        await txDone(tx);
+    });
+}
+
+async function dbDeleteCache(keys) {
+    const list = Array.isArray(keys) ? keys : [keys];
+    if (!list.length) return;
+    return withDb(async d => {
+        if (!d.objectStoreNames.contains(CACHE)) return;
+        const tx = d.transaction(CACHE, 'readwrite');
+        const store = tx.objectStore(CACHE);
+        for (const k of list) store.delete(k);
         await txDone(tx);
     });
 }
@@ -2397,10 +2449,16 @@ async function dbxMetadata(path) {
 /**
  * mode: 'overwrite' (default) · 'add' (fail if the file exists) · { update: rev } (fail if the
  * file is no longer at that revision — someone else uploaded meanwhile). Failures read "…conflict…".
+ * strict: also treat a deleted file as a conflict under `{ update: rev }`, so optimistic uploads
+ * never resurrect a chat deleted on another device.
  */
-async function dbxUpload(path, blob, ts, mode = 'overwrite') {
+async function dbxUpload(path, blob, ts, mode = 'overwrite', { strict = false } = {}) {
     const m = mode && typeof mode === 'object' ? { '.tag': 'update', update: mode.update } : mode;
-    const arg = { path, mode: m, mute: true, autorename: false, client_modified: new Date(ts).toISOString().replace(/\.\d+Z$/, 'Z') };
+    const arg = {
+        path, mode: m, mute: true, autorename: false,
+        ...(strict ? { strict_conflict: true } : {}),
+        client_modified: new Date(ts).toISOString().replace(/\.\d+Z$/, 'Z'),
+    };
     const res = await dbxFetch(`${DBX_CONTENT}/2/files/upload`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream', 'Dropbox-API-Arg': dbxArg(arg) },
@@ -2542,82 +2600,106 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
             const path = dbxPathOf(m);
             mine ??= chatState(parseJsonl(text));
             const full = () => (mine.msgs ? mine : (mine = chatState(parseJsonl(text)))); // isAncestor reads messages
+            let up = null;
             let mode = 'overwrite';
             if (!forced) {
-                const remote = await dbxMetadata(path);
-                const markSent = async () => {
-                    m.cloud = Date.now();
-                    await dbMarkCloud(m.id, m.cloud);
-                    if (recentSnapText?.id === m.id) recentSnapText = null;
-                    doneUnsent(m.key);
-                    setCloudRecord(m.key, { ts: m.cloud, count: m.count });
-                    cloud.pending--;
-                };
-                if (remote) {
-                    const known = syncBase(m.key);
-                    const base = known?.skipped || known?.deleted ? null : known; // "skip" in the sync dialog is no agreement
-                    // Same messages as Dropbox already has (only the chat header differs, e.g.
-                    // right after a sync rewrote this chat): nothing worth sending.
-                    if (base && base.rev === remote.rev && base.sig === mine.sig && base.meta !== undefined && metaEq(base.meta, mine.meta)) { await markSent(); continue; }
-                    if (!base || base.rev !== remote.rev) {
-                        // Dropbox changed since this browser last matched it (another device or ST
-                        // server uploaded). Only send ours if it grew out of what is there.
-                        const rText = await dbxDownloadText(`rev:${remote.rev}`);
-                        const r = chatState(parseJsonl(rText));
-                        if (r.sig === mine.sig && metaEq(r.meta, mine.meta)) {
-                            setSyncBase(m.key, { rev: remote.rev, sig: mine.sig, meta: mine.meta ?? r.meta, mk: mine.mk ?? r.mk });
+                const known = syncBase(m.key);
+                const base = known?.skipped || known?.deleted ? null : known; // "skip" in the sync dialog is no agreement
+                // Fast path (1 RTT): when we know Dropbox's rev & size, this chat moved on, and it
+                // didn't shrink sharply, upload directly with `strict_conflict: true` (so a modified
+                // OR deleted file on Dropbox rejects cleanly and falls through to full inspection).
+                const canFastUpload = !!(base && base.rev && typeof base.size === 'number'
+                    && !(base.size > 20_000 && blob.size < base.size * 0.6)
+                    && !(base.sig === mine.sig && base.meta !== undefined && metaEq(base.meta, mine.meta)));
+                if (canFastUpload) {
+                    try {
+                        up = await dbxUpload(path, blob, m.ts, { update: base.rev }, { strict: true });
+                    } catch (e) {
+                        if (!/conflict|not_found/.test(String(e?.message))) throw e;
+                        up = null; // Dropbox moved or deleted since base.rev: inspect below
+                    }
+                }
+            }
+            if (!up) {
+                if (!forced) {
+                    const remote = await dbxMetadata(path);
+                    const markSent = async () => {
+                        m.cloud = Date.now();
+                        await dbMarkCloud(m.id, m.cloud);
+                        if (recentSnapText?.id === m.id) recentSnapText = null;
+                        doneUnsent(m.key);
+                        setCloudRecord(m.key, { ts: m.cloud, count: m.count });
+                        cloud.pending--;
+                    };
+                    if (remote) {
+                        const known = syncBase(m.key);
+                        const base = known?.skipped || known?.deleted ? null : known; // "skip" in the sync dialog is no agreement
+                        // Same messages as Dropbox already has (only the chat header differs, e.g.
+                        // right after a sync rewrote this chat): nothing worth sending.
+                        if (base && base.rev === remote.rev && base.sig === mine.sig && base.meta !== undefined && metaEq(base.meta, mine.meta)) {
+                            if (typeof base.size !== 'number' && typeof remote.size === 'number') setSyncBase(m.key, { ...base, size: remote.size });
                             await markSent();
                             continue;
                         }
-                        const rHash = jsonlHash(rText);
-                        const ownOldCopy = !!rHash && list.some(x => x.hash === rHash);
-                        if (r.sig === mine.sig) {
-                            // Same messages, different chat metadata: send ours only if Dropbox's
-                            // metadata hasn't changed since we last matched; otherwise the sync merges.
-                            if (!ownOldCopy && !(base && base.meta === r.meta)) {
-                                hold('Dropbox มีฉบับที่แก้จากเครื่องอื่น — ต้องซิงค์ก่อน', 'diverged');
+                        if (!base || base.rev !== remote.rev) {
+                            // Dropbox changed since this browser last matched it (another device or ST
+                            // server uploaded). Only send ours if it grew out of what is there.
+                            const rText = await dbxDownloadText(`rev:${remote.rev}`);
+                            const r = chatState(parseJsonl(rText));
+                            if (r.sig === mine.sig && metaEq(r.meta, mine.meta)) {
+                                setSyncBase(m.key, { rev: remote.rev, size: remote.size ?? new Blob([rText]).size, sig: mine.sig, meta: mine.meta ?? r.meta, mk: mine.mk ?? r.mk });
+                                await markSent();
                                 continue;
                             }
-                        } else {
-                            // Ours is still what we last matched, so Dropbox holds a newer change
-                            // (maybe deleted messages): sending ours would undo it.
-                            if (base && base.sig === mine.sig) {
-                                hold('Dropbox มีฉบับที่แก้จากเครื่องอื่น — ต้องซิงค์ก่อน', 'diverged');
-                                continue;
-                            }
-                            // Messages there unchanged since we last matched (only its header moved on)?
-                            const unchanged = base && base.sig === r.sig;
-                            if (!unchanged && !ownOldCopy && !isAncestor(r, full())) {
-                                hold('Dropbox มีฉบับที่แก้จากเครื่องอื่น — ต้องซิงค์ก่อน', 'diverged');
-                                continue;
+                            const rHash = jsonlHash(rText);
+                            const ownOldCopy = !!rHash && list.some(x => x.hash === rHash);
+                            if (r.sig === mine.sig) {
+                                // Same messages, different chat metadata: send ours only if Dropbox's
+                                // metadata hasn't changed since we last matched; otherwise the sync merges.
+                                if (!ownOldCopy && !(base && base.meta === r.meta)) {
+                                    hold('Dropbox มีฉบับที่แก้จากเครื่องอื่น — ต้องซิงค์ก่อน', 'diverged');
+                                    continue;
+                                }
+                            } else {
+                                // Ours is still what we last matched, so Dropbox holds a newer change
+                                // (maybe deleted messages): sending ours would undo it.
+                                if (base && base.sig === mine.sig) {
+                                    hold('Dropbox มีฉบับที่แก้จากเครื่องอื่น — ต้องซิงค์ก่อน', 'diverged');
+                                    continue;
+                                }
+                                // Messages there unchanged since we last matched (only its header moved on)?
+                                const unchanged = base && base.sig === r.sig;
+                                if (!unchanged && !ownOldCopy && !isAncestor(r, full())) {
+                                    hold('Dropbox มีฉบับที่แก้จากเครื่องอื่น — ต้องซิงค์ก่อน', 'diverged');
+                                    continue;
+                                }
                             }
                         }
+                        // Never let a chat that came back truncated overwrite a fuller copy in Dropbox.
+                        if (remote.size > 20_000 && blob.size < remote.size * 0.6) {
+                            hold(`ไฟล์บน Dropbox ใหญ่กว่ามาก (${fmtBytes(remote.size)} → ${fmtBytes(blob.size)})`);
+                            continue;
+                        }
+                        mode = { update: remote.rev };
+                    } else {
+                        // Not in Dropbox: deleted on another device? Then don't bring it back.
+                        if (await dbxMetadata(dbxTombPathOf(m))) {
+                            if (syncBase(m.key)?.deleted) { await markSent(); continue; }
+                            hold('แชทนี้ถูกลบที่อีกเครื่องแล้ว — กดซิงค์เพื่อเลือกว่าจะลบหรือเก็บไว้', 'diverged');
+                            continue;
+                        }
+                        mode = 'add';
                     }
-                    // Never let a chat that came back truncated overwrite a fuller copy in Dropbox.
-                    if (remote.size > 20_000 && blob.size < remote.size * 0.6) {
-                        hold(`ไฟล์บน Dropbox ใหญ่กว่ามาก (${fmtBytes(remote.size)} → ${fmtBytes(blob.size)})`);
-                        continue;
-                    }
-                    mode = { update: remote.rev };
-                } else {
-                    // Not in Dropbox: deleted on another device? Then don't bring it back.
-                    if (await dbxMetadata(dbxTombPathOf(m))) {
-                        if (syncBase(m.key)?.deleted) { await markSent(); continue; }
-                        hold('แชทนี้ถูกลบที่อีกเครื่องแล้ว — กดซิงค์เพื่อเลือกว่าจะลบหรือเก็บไว้', 'diverged');
-                        continue;
-                    }
-                    mode = 'add';
+                }
+                try {
+                    up = await dbxUpload(path, blob, m.ts, mode);
+                } catch (e) {
+                    if (!/conflict/.test(String(e?.message))) throw e;
+                    hold('Dropbox มีฉบับที่แก้จากเครื่องอื่น — ต้องซิงค์ก่อน', 'diverged');
+                    continue;
                 }
             }
-            let up;
-            try {
-                up = await dbxUpload(path, blob, m.ts, mode);
-            } catch (e) {
-                if (!/conflict/.test(String(e?.message))) throw e;
-                hold('Dropbox มีฉบับที่แก้จากเครื่องอื่น — ต้องซิงค์ก่อน', 'diverged');
-                continue;
-            }
-            setSyncBase(m.key, { rev: up.rev, sig: mine.sig, meta: mine.meta, mk: mine.mk });
+            setSyncBase(m.key, { rev: up.rev, size: up.size ?? blob.size, sig: mine.sig, meta: mine.meta, mk: mine.mk });
             m.cloud = Date.now();
             await dbMarkCloud(m.id, m.cloud);
             if (recentSnapText?.id === m.id) recentSnapText = null;
@@ -2685,20 +2767,20 @@ async function cloudPull(progress, { onlyKey = null } = {}) {
     for (const m of all) if ((m.sv || 0) < SNAP_VERSION) { try { await upgradeSnapshot(m); } catch { /* ignore */ } }
     const seen = new Set(all.map(m => `${m.key}|${m.hash}`));
     const c = ctx();
-    let added = 0, skipped = 0;
-    for (let i = 0; i < files.length; i++) {
-        progress?.(`กำลังดึง ${i + 1}/${files.length}…`);
-        const f = files[i];
+    let added = 0, skipped = 0, done = 0;
+    await runPool(files, 3, async f => {
+        progress?.(`กำลังดึง ${++done}/${files.length}…`);
         const parts = String(f.path_display || '').split('/').filter(Boolean);
-        if (parts.length !== 3 || !['character', 'group'].includes(parts[0])) { skipped++; continue; }
+        if (parts.length !== 3 || !['character', 'group'].includes(parts[0])) { skipped++; return; }
         const isGroup = parts[0] === 'group';
         const entity = dbxUnseg(parts[1]);
         const chatId = dbxUnseg(parts[2].replace(/\.jsonl$/i, ''));
         const key = `${isGroup ? 'g' : 'c'}:${entity}:${chatId}`;
         let text, d;
-        try { text = await dbxDownloadText(f.path_lower); d = deriveFromJsonl(text); } catch (e) { console.warn(LOG, e); skipped++; continue; }
+        try { text = await dbxDownloadText(f.path_lower); d = deriveFromJsonl(text); } catch (e) { console.warn(LOG, e); skipped++; return; }
         if (d.count) setCloudRecord(key, { ts: Date.parse(f.server_modified) || Date.now(), count: d.count });
-        if (!d.count || seen.has(`${key}|${d.hash}`)) { skipped++; continue; }
+        if (!d.count || seen.has(`${key}|${d.hash}`)) { skipped++; return; }
+        seen.add(`${key}|${d.hash}`);
         let label = entity;
         if (isGroup) label = (c.groups || []).find(g => String(g.id) === entity)?.name ?? `Group ${entity}`;
         else {
@@ -2716,10 +2798,9 @@ async function cloudPull(progress, { onlyKey = null } = {}) {
             cloud: Date.now(),
         };
         await dbAdd(meta, packed, d.sigs);
-        seen.add(`${key}|${d.hash}`);
         added++;
         text = null;
-    }
+    });
     updateIndicator();
     return { added, skipped, total: files.length };
 }
@@ -3182,17 +3263,17 @@ async function syncClassify(f, t, { keepData = false } = {}) {
     // Same messages as when we last matched; only the header changed (e.g. the other side
     // re-saved it after a sync). Anything new here is for the upload to send.
     if (base && !base.skipped && base.sig === remote.sig && base.meta !== undefined && metaEq(base.meta, remote.meta)) {
-        setSyncBase(t.key, { rev: f.rev, sig: remote.sig, meta: base.meta, mk: base.mk });
+        setSyncBase(t.key, { rev: f.rev, ...(typeof f.size === 'number' ? { size: f.size } : {}), sig: remote.sig, meta: base.meta, mk: base.mk });
         return null;
     }
     const localArr = await serverChat(t);
     const local = chatState(localArr);
     const item = {
-        t, rev: f.rev, path: f.path_lower, when: Date.parse(f.client_modified) || Date.parse(f.server_modified) || 0,
+        t, rev: f.rev, size: typeof f.size === 'number' ? f.size : undefined, path: f.path_lower, when: Date.parse(f.client_modified) || Date.parse(f.server_modified) || 0,
         remote: { count: remote.count, sig: remote.sig, keys: remote.keys, meta: remote.meta },
         local: { count: local.count, sig: local.sig, keys: local.keys, meta: local.meta },
     };
-    const agree = () => { setSyncBase(t.key, { rev: f.rev, sig: remote.sig, meta: remote.meta ?? local.meta, mk: remote.mk ?? local.mk }); return null; };
+    const agree = () => { setSyncBase(t.key, { rev: f.rev, ...(typeof f.size === 'number' ? { size: f.size } : {}), sig: remote.sig, meta: remote.meta ?? local.meta, mk: remote.mk ?? local.mk }); return null; };
     const autoItem = kind => (keepData
         ? { ...item, kind, _prefetched: { remoteText, remote, localArr, local } }
         : { ...item, kind });
@@ -3284,7 +3365,8 @@ async function syncUseRemote(item, { asNewChat = false, prefetched = null } = {}
         if (remote.count < local.count) await ackShrink(t.key); // fewer messages on purpose, not a broken load
         await addSnapshotText(t, remoteText, { source: 'dropbox', cloud: now, ts: now });
         // Base = what Dropbox holds; if merged metadata differs from it, the upload sends ours.
-        setSyncBase(t.key, { rev: item.rev, sig: remote.sig, meta: remote.meta ?? local.meta, mk: remote.mk ?? local.mk });
+        const remoteSize = typeof item.size === 'number' ? item.size : new Blob([remoteText]).size;
+        setSyncBase(t.key, { rev: item.rev, size: remoteSize, sig: remote.sig, meta: remote.meta ?? local.meta, mk: remote.mk ?? local.mk });
         setCloudRecord(t.key, { ts: now, count: remote.count });
         cloud.withheld = cloud.withheld.filter(w => w.key !== t.key);
     }
@@ -3301,16 +3383,17 @@ async function syncUseLocal(item, { prefetched = null } = {}) {
     const st = reuseLocal && prefetched.local ? prefetched.local : chatState(arr);
     if (!st.count) throw new Error('แชทนี้ไม่มีในเซิร์ฟเวอร์แล้ว');
     const text = toJsonl(arr);
+    const blob = new Blob([text], { type: 'application/octet-stream' });
     let up;
     try {
-        up = await dbxUpload(dbxPathOf(t), new Blob([text], { type: 'application/octet-stream' }), Date.now(), { update: item.rev });
+        up = await dbxUpload(dbxPathOf(t), blob, Date.now(), { update: item.rev });
     } catch (e) {
         if (/conflict/.test(String(e?.message))) throw new Error('ไฟล์บน Dropbox เพิ่งเปลี่ยนอีก — กดซิงค์อีกครั้งแล้วเลือกใหม่');
         throw e;
     }
     const now = Date.now();
     await addSnapshotText(t, text, { source: 'before-sync', cloud: now, ts: now });
-    setSyncBase(t.key, { rev: up.rev, sig: st.sig, meta: st.meta, mk: st.mk });
+    setSyncBase(t.key, { rev: up.rev, size: up.size ?? blob.size, sig: st.sig, meta: st.meta, mk: st.mk });
     setCloudRecord(t.key, { ts: now, count: st.count });
     cloud.withheld = cloud.withheld.filter(w => w.key !== t.key);
 }
@@ -3463,9 +3546,10 @@ async function renameInDropbox(oldT, newT) {
     const old = await dbxMetadata(dbxPathOf(oldT));
     if (st.count && (old || syncBase(oldT.key) || (await dbMetaByKey(newT.key)).some(m => m.cloud))) {
         const now = Date.now();
-        const up = await dbxUpload(dbxPathOf(newT), new Blob([toJsonl(arr)], { type: 'application/octet-stream' }), now, 'overwrite');
+        const blob = new Blob([toJsonl(arr)], { type: 'application/octet-stream' });
+        const up = await dbxUpload(dbxPathOf(newT), blob, now, 'overwrite');
         try { await dbxRpc('files/delete_v2', { path: dbxTombPathOf(newT) }); } catch { /* no marker */ }
-        setSyncBase(newT.key, { rev: up.rev, sig: st.sig, meta: st.meta, mk: st.mk });
+        setSyncBase(newT.key, { rev: up.rev, size: up.size ?? blob.size, sig: st.sig, meta: st.meta, mk: st.mk });
         setCloudRecord(newT.key, { ts: now, count: st.count });
         await markKeySent(newT.key);
     }
@@ -3534,11 +3618,11 @@ async function serverChatList() {
         }
         return out;
     }
-    for (const ch of c.characters || []) {
+    await runPool(c.characters || [], 4, async ch => {
         const r = await fetch('/api/characters/chats', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar_url: ch.avatar }) });
         const list = r.ok ? await r.json() : [];
         if (Array.isArray(list)) for (const x of list) add('character', ch.avatar, x.file_name, x.chat_items);
-    }
+    });
     for (const g of c.groups || []) for (const id of g.chats || []) add('group', g.id, id, 0);
     return out;
 }
@@ -3553,13 +3637,14 @@ async function cleanSyncPlan(progress) {
     await flush();
     await cloudTick({ ignoreGap: true });
     progress?.('กำลังซิงค์ตามปกติก่อน…');
-    const pulled = await syncPull({});
+    const pulled = await syncPull({ returnFiles: true });
     if (pulled?.busy) throw new Error('Dropbox กำลังทำงานอื่นอยู่ — ลองอีกครั้งในอีกสักครู่');
     syncReport(pulled, { quiet: true });
     progress?.('กำลังเทียบรายชื่อแชท…');
     const local = await serverChatList();
     const localLower = new Set([...local.keys()].map(k => k.toLowerCase()));
-    const files = await listChatFiles();
+    // Reuse the listing syncPull just fetched unless syncPull wrote/pushed files to Dropbox.
+    const files = (pulled.files && !pulled.pushed) ? pulled.files : await listChatFiles();
     const remove = [], keep = [], upload = [];
     const inDropbox = new Set(), tombs = new Set();
     for (const f of files) {
@@ -3591,13 +3676,13 @@ async function cleanSyncPlan(progress) {
     // Chats that hold only their greeting stay off Dropbox, like their backups.
     const members = g => Math.max(1, (ctx().groups || []).find(x => String(x.id) === String(g))?.members?.length || 1);
     const maybeGreeting = upload.filter(x => x.count <= (x.type === 'group' ? members(x.entity) : 1));
-    for (const x of maybeGreeting) {
+    await runPool(maybeGreeting, 4, async x => {
         try {
             const st = chatState(await serverChat(syncTargetOf(x.type, x.entity, x.chatId)));
             x.count = st.count;
             if (!st.count || isGreetingOnly(st.msgs, st.head?.chat_metadata, { type: x.type, groupId: x.entity })) x.skip = true;
         } catch { x.skip = true; }
-    }
+    });
     const pendingChoices = sync.decisions.filter(x => !['new', 'gone', 'deleted'].includes(x.kind)).length;
     return {
         made: Date.now(),
@@ -3625,8 +3710,13 @@ async function cleanSyncApply(plan, { only = null, upload = true, progress } = {
             progress?.(`กำลังลบออกจาก Dropbox ${i + 1}/${toRemove.length}…`);
             try {
                 const t = syncTargetOf(x.type, x.entity, x.chatId);
-                let st = { sig: '', count: 0 };
-                try { st = chatState(parseJsonl(await dbxDownloadText(`rev:${x.rev}`))); } catch { /* deleted meanwhile */ }
+                const known = syncBase(x.key);
+                let st = known && !known.deleted && known.rev === x.rev && known.sig
+                    ? { sig: known.sig, count: cloudRecord(x.key)?.count || 0 }
+                    : { sig: '', count: 0 };
+                if (!st.sig) {
+                    try { st = chatState(parseJsonl(await dbxDownloadText(`rev:${x.rev}`))); } catch { /* deleted meanwhile */ }
+                }
                 await syncDeleteEverywhere(t, { path: x.path, note: { clean: true, sig: st.sig || undefined } });
                 out.removed.push({ ...x, count: st.count });
             } catch (e) {
@@ -3667,16 +3757,17 @@ async function uploadServerChat(t) {
     const arr = await serverChat(t);
     const st = chatState(arr);
     if (!st.count) return false;
+    const blob = new Blob([toJsonl(arr)], { type: 'application/octet-stream' });
     let up;
     try {
-        up = await dbxUpload(dbxPathOf(t), new Blob([toJsonl(arr)], { type: 'application/octet-stream' }), Date.now(), 'add');
+        up = await dbxUpload(dbxPathOf(t), blob, Date.now(), 'add');
     } catch (e) {
         if (/conflict/.test(String(e?.message))) return false;
         throw e;
     }
     try { await dbxRpc('files/delete_v2', { path: dbxTombPathOf(t) }); } catch { /* no marker */ }
     const now = Date.now();
-    setSyncBase(t.key, { rev: up.rev, sig: st.sig, meta: st.meta, mk: st.mk });
+    setSyncBase(t.key, { rev: up.rev, size: up.size ?? blob.size, sig: st.sig, meta: st.meta, mk: st.mk });
     setCloudRecord(t.key, { ts: now, count: st.count });
     await markKeySent(t.key);
     return true;
@@ -3764,14 +3855,60 @@ function markerPrune(d) {
 }
 const markerIsOld = (f, prune) => (Date.parse(f.server_modified) || Infinity) < prune.cutoff;
 
-/** Remove one deletion marker from Dropbox; false (and the round isn't done) when it couldn't. */
-async function pruneMarker(f, prune) {
-    if (prune.left <= 0) { prune.done = false; return false; }
-    prune.left--;
-    try { await dbxRpc('files/delete_v2', { path: f.path_lower || f.path_display }); } catch (e) {
-        if (!/not_found/.test(String(e?.message))) { console.warn(LOG, 'marker', f.path_display, e); prune.done = false; return false; }
+/** Remove up to `prune.left` deletion markers from Dropbox in batches of 100 (`files/delete_batch`). */
+async function pruneMarkersBatch(entries, prune, onRemoved) {
+    if (!entries.length || prune.left <= 0) {
+        if (entries.length) prune.done = false;
+        return 0;
     }
-    return true;
+    if (entries.length > prune.left) prune.done = false;
+    const take = entries.slice(0, prune.left);
+    prune.left -= take.length;
+    let removed = 0;
+    for (let i = 0; i < take.length; i += 100) {
+        const chunk = take.slice(i, i + 100);
+        try {
+            let res = await dbxRpc('files/delete_batch', {
+                entries: chunk.map(x => ({ path: x.f.path_lower || x.f.path_display })),
+            });
+            for (let poll = 0; res?.['.tag'] === 'async_job_id' && poll < 25; poll++) {
+                await new Promise(r => setTimeout(r, 800));
+                res = await dbxRpc('files/delete_batch/check', { async_job_id: res.async_job_id });
+            }
+            if (res?.['.tag'] !== 'complete' || !Array.isArray(res.entries)) {
+                prune.done = false;
+                break;
+            }
+            for (let j = 0; j < chunk.length; j++) {
+                const r = res.entries[j];
+                const ok = r?.['.tag'] === 'success'
+                    || (r?.['.tag'] === 'failure' && /not_found/.test(JSON.stringify(r.failure ?? '')));
+                if (ok) {
+                    const p = String(chunk[j].f.path_lower || chunk[j].f.path_display || '').toLowerCase();
+                    if (p) watch.ownGone.add(p);
+                    removed++;
+                    onRemoved?.(chunk[j]);
+                } else {
+                    prune.done = false;
+                }
+            }
+        } catch (e) {
+            console.warn(LOG, 'marker batch', e);
+            prune.done = false;
+            break;
+        }
+    }
+    return removed;
+}
+
+/** Parse a Dropbox file entry if it is a chat (.jsonl) or chat deletion marker (/deleted/…/*.json). */
+function parseChatEntry(f) {
+    const parts = String(f?.path_display || f?.path_lower || '').split('/').filter(Boolean);
+    const tomb = parts[0] === 'deleted';
+    if (tomb) parts.shift();
+    if (parts.length !== 3 || !['character', 'group'].includes(parts[0])) return null;
+    if (!(tomb ? /\.json$/i : /\.jsonl$/i).test(parts[2])) return null;
+    return { tomb, t: syncTargetOf(parts[0], dbxUnseg(parts[1]), dbxUnseg(parts[2].replace(/\.jsonl?$/i, ''))) };
 }
 
 /**
@@ -3830,31 +3967,23 @@ function cardsWanted(files) {
  * Bring this server up to date with Dropbox: write what is safe, collect what needs a choice.
  * auto: skip (don't wait) if Dropbox is busy.
  */
-async function syncPull({ auto = false, only = null, quiet = false } = {}) {
+async function syncPull({ auto = false, only = null, quiet = false, returnFiles = false } = {}) {
     if (!dbxConnected()) throw new Error('ยังไม่ได้เชื่อมต่อ Dropbox');
     const d = dbxSettings();
     if (!d.syncSince) { d.syncSince = Date.now(); saveSettings(); }
     if (cloud.running && !auto) setBadge('pending', 'รอส่งขึ้น Dropbox ให้เสร็จก่อน…', { quiet });
     return await withCloudLock(async () => {
-        const out = { applied: [], decisions: [], missing: new Map(), noCard: new Set(), orphans: [], errors: [], itemsApplied: [], itemsInvalid: [], itemsSent: 0 };
+        const out = { applied: [], decisions: [], missing: new Map(), noCard: new Set(), orphans: [], errors: [], itemsApplied: [], itemsInvalid: [], itemsSent: 0, pushed: 0 };
         sync.error = '';
         cloud.held.clear(); // what Dropbox holds may have changed: the next upload looks again
         if (!only) watch.localDirty = false;
         setBadge('check', '', { quiet });
         try {
             const files = await listChatFiles(only);
+            if (returnFiles) out.files = files;
             const prune = only ? null : markerPrune(d);
             if (!only) await syncItems(files, out, { auto, want: cardsWanted(files), prune });
-            // /character|group/<entity>/<chat>.jsonl, or a deletion marker /deleted/…/<chat>.json
-            const parse = f => {
-                const parts = String(f.path_display || '').split('/').filter(Boolean);
-                const tomb = parts[0] === 'deleted';
-                if (tomb) parts.shift();
-                if (parts.length !== 3 || !['character', 'group'].includes(parts[0])) return null;
-                if (!(tomb ? /\.json$/i : /\.jsonl$/i).test(parts[2])) return null;
-                return { tomb, t: syncTargetOf(parts[0], dbxUnseg(parts[1]), dbxUnseg(parts[2].replace(/\.jsonl?$/i, ''))) };
-            };
-            const parsed = files.map(parse);
+            const parsed = files.map(parseChatEntry);
             // Cards Dropbox holds: a chat skipped for want of its character either waits for its
             // card to arrive, or for the other device to send the card at all.
             const cardsThere = new Set(files.map(f => String(f.path_lower || '')).filter(p => p.startsWith('/cards/')));
@@ -3898,7 +4027,7 @@ async function syncPull({ auto = false, only = null, quiet = false } = {}) {
                     if (!item) continue;
                     const prefetched = item._prefetched;
                     delete item._prefetched;
-                    if (item.kind === 'push') { await syncUseLocal(item, { prefetched }); continue; }
+                    if (item.kind === 'push') { await syncUseLocal(item, { prefetched }); out.pushed++; continue; }
                     if (AUTO_KINDS.includes(item.kind)) {
                         badgeApply(t.label);
                         await (item.kind === 'remove' ? syncDeleteLocal(item, { prefetched }) : syncUseRemote(item, { prefetched }));
@@ -3917,14 +4046,25 @@ async function syncPull({ auto = false, only = null, quiet = false } = {}) {
             // Chat deletion markers older than MARKER_KEEP_DAYS: once this device followed them
             // (or the chat came back, which wins anyway) they only make every sync longer.
             if (prune && !out.errors.length) {
+                const oldTombs = [];
                 for (let i = 0; i < files.length; i++) {
                     const p = parsed[i];
                     if (!p?.tomb || !markerIsOld(files[i], prune)) continue;
                     const B = syncBase(p.t.key);
                     if (!inDropbox.has(p.t.key) && !(B?.deleted && B.rev === files[i].rev)) continue; // still waiting here
-                    syncProgress(`ล้างป้ายลบที่เก่ากว่า ${MARKER_KEEP_DAYS} วัน…`, 'ล้างป้ายลบเก่า');
-                    if (await pruneMarker(files[i], prune)) prune.chats++;
-                    else if (prune.left <= 0) break;
+                    oldTombs.push({ f: files[i], key: p.t.key, back: inDropbox.has(p.t.key) });
+                }
+                if (oldTombs.length) {
+                    syncProgress(`ล้างป้ายลบที่เก่ากว่า ${MARKER_KEEP_DAYS} วัน (${Math.min(oldTombs.length, prune.left)})…`, 'ล้างป้ายลบเก่า');
+                    prune.chats += await pruneMarkersBatch(oldTombs, prune, ({ key, back }) => {
+                        if (!back) {
+                            setSyncBase(key, null);
+                            try {
+                                const cr = cloudRecords();
+                                if (key in cr) { delete cr[key]; lsWriteJson('cab_cloud_state', cr); }
+                            } catch { /* ignore */ }
+                        }
+                    });
                 }
                 if (sync.dbxCounts) { sync.dbxCounts.chatTombs -= prune.chats; sync.dbxCounts.itemTombs -= prune.items; sync.dbxCounts.total -= prune.chats + prune.items; }
                 if (prune.chats + prune.items) sync.pruned = { n: (sync.pruned?.n || 0) + prune.chats + prune.items, at: Date.now() };
@@ -4071,9 +4211,120 @@ function scheduleSyncRetry(why) {
 const syncRetryDue = () => !!sync.retryAt && Date.now() >= sync.retryAt;
 
 /**
- * Has anything changed since the last full sync? One list_folder/continue request: if the
- * other device wrote to Dropbox, or something was saved on this device, run a full sync;
- * otherwise do nothing. visible: returning to the app — the badge shows the (short) check.
+ * Turn remote `list_folder/continue` entries into a chat-only delta list when every remote
+ * change is a chat file or chat deletion marker whose character/group is already here.
+ * Returns null when any non-chat item, missing character, or ambiguous deletion is present
+ * (in which case the caller runs a full syncPull).
+ */
+function parseDeltaChatEntries(allEntries) {
+    const byPath = new Map();
+    for (const e of allEntries) {
+        if (!e || e['.tag'] === 'folder') continue;
+        const p = String(e.path_lower || e.path_display || '').toLowerCase();
+        if (p) byPath.set(p, e);
+    }
+    const chatFiles = new Map(); // key -> { f, tomb: false, t }
+    const chatTombs = new Map(); // key -> { f, tomb: true, t }
+    const deleted = [];
+    for (const e of byPath.values()) {
+        if (e['.tag'] === 'file') {
+            if (watch.ownRevs.has(e.rev)) continue;
+            const parsed = parseChatEntry(e);
+            if (!parsed) return null; // card, preset, lorebook, persona, QR, regex, CP… -> full sync
+            if (!parsed.tomb && parsed.t.missing) return null; // character missing -> let full sync fetch card first
+            if (parsed.tomb) chatTombs.set(parsed.t.key, { f: e, tomb: true, t: parsed.t });
+            else chatFiles.set(parsed.t.key, { f: e, tomb: false, t: parsed.t });
+        } else if (e['.tag'] === 'deleted') {
+            const p = String(e.path_lower || '').toLowerCase();
+            if (watch.ownGone.has(p)) continue;
+            deleted.push(e);
+        }
+    }
+    // Same chat key appearing as both file and tomb in one delta: let full sync resolve.
+    for (const k of chatTombs.keys()) if (chatFiles.has(k)) return null;
+    // Every remote deletion must pair with a tomb (chat deleted) or restored chat file in this delta.
+    for (const e of deleted) {
+        const parsed = parseChatEntry(e);
+        if (!parsed) return null;
+        if (parsed.tomb) { if (!chatFiles.has(parsed.t.key)) return null; }
+        else { if (!chatTombs.has(parsed.t.key)) return null; }
+    }
+    const list = [...chatFiles.values(), ...chatTombs.values()];
+    if (!list.length) return [];
+    const modified = x => Date.parse(x.f.server_modified) || 0;
+    return list.sort((a, b) => modified(b) - modified(a));
+}
+
+/** Fast path for syncCheck: apply only the chat files / deletion markers returned by list_folder/continue. */
+async function syncPullDelta(entries, { cursor, startCursor, quiet = true } = {}) {
+    if (!dbxConnected()) return null;
+    const d = dbxSettings();
+    if (!d.syncSince) { d.syncSince = Date.now(); saveSettings(); }
+    return await withCloudLock(async () => {
+        const out = { applied: [], decisions: [], errors: [], itemsApplied: [], itemsInvalid: [], itemsSent: 0 };
+        sync.error = '';
+        setBadge('check', '', { quiet });
+        const bases = syncBases();
+        const todo = entries.filter(({ f, tomb, t }) => {
+            const B = bases[t.key];
+            if (tomb) return !(B?.deleted && B.rev === f.rev);
+            return !(B && !B.deleted && B.rev === f.rev);
+        });
+        const looked = new Set(entries.map(x => x.t.key));
+        for (const k of looked) cloud.held.delete(k);
+        try {
+            for (let n = 0; n < todo.length; n++) {
+                const { f, tomb, t } = todo[n];
+                syncProgress(`กำลังตรวจแชท ${n + 1}/${todo.length}…`, `แชท ${n + 1}/${todo.length}`);
+                const waiting = sync.decisions.find(x => x.t.key === t.key && x.rev === f.rev);
+                if (waiting) { out.decisions.push({ ...waiting, t }); continue; }
+                try {
+                    const item = tomb
+                        ? await syncClassifyDeleted(f, t, { keepData: true })
+                        : await syncClassify(f, t, { keepData: true });
+                    if (!item) continue;
+                    const prefetched = item._prefetched;
+                    delete item._prefetched;
+                    if (item.kind === 'push') { await syncUseLocal(item, { prefetched }); continue; }
+                    if (AUTO_KINDS.includes(item.kind)) {
+                        badgeApply(t.label);
+                        await (item.kind === 'remove' ? syncDeleteLocal(item, { prefetched }) : syncUseRemote(item, { prefetched }));
+                        out.applied.push(item);
+                    } else {
+                        out.decisions.push(item);
+                    }
+                } catch (e) {
+                    if (e?.busy || e?.stale) { out.retry = true; continue; }
+                    console.warn(LOG, 'delta sync', t.key, e);
+                    out.errors.push(`${t.label}: ${e?.message ?? e}`);
+                    if (/Dropbox (ขอให้รอ|ยกเลิกสิทธิ์)/.test(String(e?.message))) break;
+                }
+            }
+        } finally {
+            sync.progress = '';
+        }
+        sync.decisions = [
+            ...sync.decisions.filter(x => !looked.has(x.t.key)),
+            ...out.decisions,
+        ];
+        sync.applied += out.applied.length;
+        sync.lastAt = Date.now();
+        sync.error = out.errors.join(' · ');
+        renderSyncStatus();
+        badgeFinish(out.applied.length);
+        // Only advance the cursor when every delta entry settled cleanly; otherwise retry catches it.
+        if (!out.errors.length && !out.retry && watch.cursor === startCursor) watch.cursor = cursor;
+        scheduleSyncRetry(out.errors.length ? 'error' : out.retry ? 'retry' : '');
+        watch.lastCheck = Date.now();
+        if (out.applied.length) notifySynced('sync');
+        return out;
+    }, { wait: false });
+}
+
+/**
+ * Has anything changed since the last full sync? One list_folder/continue request: if only chats
+ * changed on the other device, apply just those (delta sync); otherwise run a full sync.
+ * visible: returning to the app — the badge shows the (short) check.
  */
 async function syncCheck({ visible = false } = {}) {
     if (!dbxConnected() || !dbxSettings().syncAuto || document.visibilityState === 'hidden') return;
@@ -4087,19 +4338,49 @@ async function syncCheck({ visible = false } = {}) {
     if (visible) setBadge('check', '', { quiet: false });
     const startCursor = watch.cursor;
     let changed = false, cursor = startCursor;
+    const allEntries = [];
     try {
         for (;;) {
             const page = await dbxRpc('files/list_folder/continue', { cursor });
-            changed ||= page.entries.some(e => (e['.tag'] === 'file' && !watch.ownRevs.has(e.rev))
-                || (e['.tag'] === 'deleted' && !watch.ownGone.has(String(e.path_lower))));
+            for (const e of page.entries) {
+                allEntries.push(e);
+                if ((e['.tag'] === 'file' && !watch.ownRevs.has(e.rev))
+                    || (e['.tag'] === 'deleted' && !watch.ownGone.has(String(e.path_lower)))) {
+                    changed = true;
+                }
+            }
             cursor = page.cursor;
             if (!page.has_more) break;
         }
     } catch (e) {
         console.warn(LOG, 'change check', e);
         changed = true; // expired cursor or a hiccup: a full sync sorts it out
+        allEntries.length = 0;
     }
     if (changed) {
+        const itemsNeedFull = itemsDirty.size > 0
+            || Date.now() - itemsFullAt > ITEMS_FULL_EVERY_MS
+            || !!markerPrune(dbxSettings());
+        const delta = !itemsNeedFull && allEntries.length ? parseDeltaChatEntries(allEntries) : null;
+        if (delta && delta.length) {
+            try {
+                const r = await syncPullDelta(delta, { cursor, startCursor, quiet: !visible });
+                if (r?.busy) {
+                    if (visible) setBadge('pending', `รอส่งแชทขึ้น Dropbox ให้เสร็จก่อน${cloud.pending > 0 ? ` (เหลือ ${cloud.pending})` : ''}…`, { quiet: false });
+                    syncSoon(3000, { quiet: !visible });
+                    return;
+                }
+                syncReport(r, { quiet: true });
+                return;
+            } catch (e) {
+                console.warn(LOG, 'delta sync failed; falling back to full sync', e);
+            }
+        }
+        if (delta && !delta.length) {
+            if (watch.cursor === startCursor) watch.cursor = cursor;
+            if (visible) setBadge('done', 'ไม่มีอะไรเปลี่ยน', { ms: 1500 });
+            return;
+        }
         if (visible) badge.phase = 'pending'; // stays visible through the full run
         sync.lastAt = 0;
         syncSoon(0, { quiet: !visible });
@@ -4116,6 +4397,7 @@ const ITEM_KINDS = ['preset', 'card', 'wi', 'persona', 'qr', 'rx', 'cp'];
 const itemsDirty = new Set(ITEM_KINDS);
 const kindOfKey = key => (key.startsWith('p:') ? 'preset' : key.slice(0, key.indexOf(':')));
 let itemsFullAt = 0;                          // last sync that compared every kind
+const itemsSweepDone = new Set();             // kinds already finished in a split full sweep
 const ITEMS_FULL_EVERY_MS = 30 * 60_000;      // safety net for a change no save request showed
 // Deletion markers (/deleted/…) older than this are removed from Dropbox, once this device has
 // followed them: a device that stays away longer may send a deleted chat or card back up.
@@ -4129,7 +4411,7 @@ const MARKER_PRUNE_MAX = 300;                   // per run, so one sync never sp
  */
 function markLocalChange(kinds = ITEM_KINDS) {
     if (cloud.lockHeld) return; // the sync's own writes
-    for (const k of kinds) itemsDirty.add(k); // also without auto sync: "ซิงค์ตอนนี้" needs to know
+    for (const k of kinds) { itemsDirty.add(k); itemsSweepDone.delete(k); } // also without auto sync: "ซิงค์ตอนนี้" needs to know
     if (!dbxConnected() || !dbxSettings().syncAuto) return;
     markLocalChangeNow();
 }
@@ -4141,6 +4423,7 @@ function markLocalChange(kinds = ITEM_KINDS) {
 const cardChecks = new Map(); // avatar -> timer
 function checkCardEdit(avatar) {
     if (cloud.lockHeld) return;
+    if (avatar) forgetCardCache(avatar);
     if (!avatar || !dbxConnected() || dbxSettings().syncCards === false) { markLocalChange(['card']); return; }
     clearTimeout(cardChecks.get(avatar));
     cardChecks.set(avatar, setTimeout(async () => {
@@ -4750,6 +5033,69 @@ const PRESET_LABEL = {
 };
 const presetHashCache = new WeakMap(); // preset object -> hash
 const cardHashCache = new Map();       // avatar -> { fp, hash }
+// Persona file -> { fp, h }: the picture's hash, kept while the server says the file is the same.
+const personaImgCache = new Map();
+let itemCacheLoaded = false;
+const itemCacheDirty = new Map();      // cache key -> { k, fp, h } | null (delete)
+
+async function hydrateItemCaches() {
+    if (itemCacheLoaded) return;
+    itemCacheLoaded = true;
+    try {
+        for (const r of await dbAllCache()) {
+            if (!r?.k || itemCacheDirty.has(r.k)) continue;
+            if (r.k.startsWith('card:')) {
+                const avatar = r.k.slice(5);
+                if (!cardHashCache.has(avatar) && r.fp && r.h) cardHashCache.set(avatar, { fp: r.fp, hash: r.h });
+            } else if (r.k.startsWith('pimg:')) {
+                const id = r.k.slice(5);
+                if (!personaImgCache.has(id) && r.fp) personaImgCache.set(id, { fp: r.fp, h: r.h ?? null });
+            }
+        }
+    } catch { /* IDB unavailable: keep in-memory cache */ }
+}
+
+async function flushItemCaches() {
+    if (!itemCacheDirty.size) return;
+    const puts = [], dels = [];
+    for (const [k, v] of itemCacheDirty) {
+        if (v) puts.push(v); else dels.push(k);
+    }
+    itemCacheDirty.clear();
+    try {
+        if (puts.length) await dbPutCacheMany(puts);
+        if (dels.length) await dbDeleteCache(dels);
+    } catch { /* non-fatal cache persistence error */ }
+}
+
+function rememberCardCache(avatar, fp, h, persist = true) {
+    if (!avatar || !fp || !h) return;
+    const prev = cardHashCache.get(avatar);
+    cardHashCache.set(avatar, { fp, hash: h });
+    if (persist && (!prev || prev.fp !== fp || prev.hash !== h)) {
+        itemCacheDirty.set(`card:${avatar}`, { k: `card:${avatar}`, fp, h });
+    }
+}
+function forgetCardCache(avatar) {
+    if (!avatar) return;
+    const a = String(avatar);
+    cardHashCache.delete(a);
+    itemCacheDirty.set(`card:${a}`, null);
+}
+function rememberPersonaImgCache(id, fp, h) {
+    if (!id) return;
+    const prev = personaImgCache.get(id);
+    personaImgCache.set(id, { fp, h });
+    if (fp && fp !== '||' && (!prev || prev.fp !== fp || prev.h !== h)) {
+        itemCacheDirty.set(`pimg:${id}`, { k: `pimg:${id}`, fp, h: h ?? null });
+    }
+}
+function forgetPersonaImgCache(id) {
+    if (!id) return;
+    const s = String(id);
+    personaImgCache.delete(s);
+    itemCacheDirty.set(`pimg:${s}`, null);
+}
 
 function itemStoreKey() { return `cab_item_base:${dbxSettings().appKey || ''}`; }
 function itemBases() {
@@ -4889,7 +5235,7 @@ const CARD_GOING_MS = 10 * 60_000;
 function noteCardGoing(avatar) {
     if (!avatar) return;
     cardsGoing.set(String(avatar), Date.now());
-    cardHashCache.delete(String(avatar));
+    forgetCardCache(avatar);
 }
 
 function localCards() {
@@ -4919,9 +5265,12 @@ function cardDataHash(card) {
 
 async function localCardHash(item) {
     const ch = item.ch;
-    const fp = `${ch.date_added}|${ch.data_size}|${ch.json_data?.length ?? ''}`;
+    const hasJson = typeof ch.json_data === 'string' && ch.json_data.length > 0;
+    const fp = hasJson
+        ? `j:${ch.json_data.length}:${hash(ch.json_data)}`
+        : (ch.date_added !== undefined ? `m:${ch.date_added}|${ch.data_size ?? ''}` : '');
     const known = cardHashCache.get(item.avatar);
-    if (known && known.fp === fp && ch.date_added !== undefined) return known.hash;
+    if (known && fp && known.fp === fp) return known.hash;
     let json = ch.json_data;
     if (!json) {
         const res = await fetch('/api/characters/get', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: item.avatar }) });
@@ -4930,7 +5279,7 @@ async function localCardHash(item) {
         json = full?.json_data ?? JSON.stringify({ data: full?.data ?? {} });
     }
     const h = cardDataHash(JSON.parse(json));
-    cardHashCache.set(item.avatar, { fp, hash: h });
+    if (fp) rememberCardCache(item.avatar, fp, h, hasJson || ch.data_size !== undefined);
     return h;
 }
 
@@ -4942,12 +5291,12 @@ async function localLorebooks() {
     const out = new Map();
     const c = ctx();
     const names = typeof c.getWorldInfoNames === 'function' ? c.getWorldInfoNames() : [];
-    for (const name of names) {
+    await runPool(names, 4, async name => {
         let obj;
         try { obj = await c.loadWorldInfo?.(name); } catch { obj = null; }
-        if (!obj || typeof obj !== 'object') continue;
+        if (!obj || typeof obj !== 'object') return;
         out.set(`wi:${name}`, { key: `wi:${name}`, type: 'wi', name, obj, label: `Lorebook: ${name}` });
-    }
+    });
     return out;
 }
 
@@ -4983,8 +5332,6 @@ const itemHash = async item => (item.type === 'preset' ? presetHash(item.obj)
 
 const blobToDataUrl = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });
 
-// Persona file -> { fp, h }: the picture's hash, kept while the server says the file is the same.
-const personaImgCache = new Map();
 const personaImageUrl = id => `User Avatars/${encodeURIComponent(id)}`;
 
 /**
@@ -4994,11 +5341,22 @@ const personaImageUrl = id => `User Avatars/${encodeURIComponent(id)}`;
  * the server's ETag/Last-Modified hasn't moved). fresh: bypass the browser's copy.
  */
 async function readPersonaImage(id, { needData = false, fresh = false } = {}) {
-    const res = await fetch(personaImageUrl(id), { cache: fresh ? 'reload' : 'no-cache' });
-    if (res.status === 404) { personaImgCache.delete(id); return { dataUrl: null, h: null }; }
+    const url = personaImageUrl(id);
+    const hit = personaImgCache.get(id);
+    if (!needData && !fresh && hit && hit.fp && hit.fp !== '||') {
+        try {
+            const head = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
+            if (head.status === 404) { forgetPersonaImgCache(id); return { dataUrl: null, h: null }; }
+            if (head.ok) {
+                const fp = ['etag', 'last-modified', 'content-length'].map(k => head.headers.get(k) ?? '').join('|');
+                if (fp !== '||' && hit.fp === fp) return { dataUrl: null, h: hit.h };
+            }
+        } catch { /* HEAD unsupported or failed: fall through to GET */ }
+    }
+    const res = await fetch(url, { cache: fresh ? 'reload' : 'no-cache' });
+    if (res.status === 404) { forgetPersonaImgCache(id); return { dataUrl: null, h: null }; }
     if (!res.ok) throw new Error(`อ่านรูป persona ไม่ได้ (${res.status})`);
     const fp = ['etag', 'last-modified', 'content-length'].map(k => res.headers.get(k) ?? '').join('|');
-    const hit = personaImgCache.get(id);
     if (!needData && !fresh && hit && fp !== '||' && hit.fp === fp) {
         try { res.body?.cancel?.(); } catch { /* nothing to cancel */ }
         return { dataUrl: null, h: hit.h };
@@ -5006,7 +5364,7 @@ async function readPersonaImage(id, { needData = false, fresh = false } = {}) {
     const blob = await res.blob();
     const dataUrl = blob.size && blob.size < PERSONA_IMG_MAX ? await blobToDataUrl(blob) : null;
     const h = isImageDataUrl(dataUrl) ? hash(dataUrl) : null;
-    personaImgCache.set(id, { fp, h });
+    rememberPersonaImgCache(id, fp, h);
     return { dataUrl: h ? dataUrl : null, h };
 }
 
@@ -5034,7 +5392,7 @@ async function applyPersona(id, obj, local) {
         delete headers['Content-Type'];
         const res = await fetch('/api/avatars/upload', { method: 'POST', headers, body: form });
         if (!res.ok) throw new Error(`ใส่รูป persona ${obj.name || id} ไม่สำเร็จ (${res.status})`);
-        personaImgCache.delete(id);
+        forgetPersonaImgCache(id);
         // Same file name as before: make the browser drop its old copy of the picture.
         for (const url of [personaImageUrl(id), `/thumbnail?type=persona&file=${encodeURIComponent(id)}`]) {
             await fetch(url, { cache: 'reload' }).catch(() => null);
@@ -5668,13 +6026,14 @@ async function deleteItemLocally(item) {
         // Chats stay on disk (each chat's own deletion syncs separately); re-importing the card brings them back.
         const res = await fetch('/api/characters/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: item.avatar, delete_chats: false }) });
         if (!res.ok && res.status !== 400) throw new Error(`ลบการ์ด ${item.avatar} ไม่สำเร็จ (${res.status})`); // 400: already gone
-        cardHashCache.delete(item.avatar);
+        forgetCardCache(item.avatar);
         try { await ctx().getCharacters?.(); } catch (e) { console.warn(LOG, e); }
     } else if (item.type === 'persona') {
         const c = ctx();
         const pu = c.powerUserSettings;
         const res = await fetch('/api/avatars/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar: item.id }) });
         if (!res.ok && res.status !== 404) throw new Error(`ลบ persona ${item.label} ไม่สำเร็จ (${res.status})`); // 404: picture already gone
+        forgetPersonaImgCache(item.id);
         if (pu) {
             delete pu.personas?.[item.id];
             delete pu.persona_descriptions?.[item.id];
@@ -5908,7 +6267,7 @@ async function applyCard(avatar, blob, localCh) {
             body: JSON.stringify({ avatar, ...(localCh.chat ? { chat: localCh.chat } : {}), fav, data: { extensions: { fav } } }),
         }).catch(() => null);
     }
-    cardHashCache.delete(avatar);
+    forgetCardCache(avatar);
 }
 
 /**
@@ -6092,15 +6451,27 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
     // Personas matched before pictures counted: look at them once so the pictures go across.
     if (Object.entries(bases).some(([k, B]) => k.startsWith('persona:') && B && !B.deleted && B.rev && B.hash !== 'invalid' && !isPersonaHashV2(B.hash))) moved.add('persona');
     // "ซิงค์ตอนนี้" compares everything; so does an automatic sync every so often (safety net).
-    if (!auto || Date.now() - itemsFullAt > ITEMS_FULL_EVERY_MS) for (const k of ITEM_KINDS) itemsDirty.add(k);
+    if (!auto) {
+        itemsSweepDone.clear();
+        for (const k of ITEM_KINDS) itemsDirty.add(k);
+    } else if (Date.now() - itemsFullAt > ITEMS_FULL_EVERY_MS) {
+        for (const k of ITEM_KINDS) if (!itemsSweepDone.has(k)) itemsDirty.add(k);
+    }
     const dirty = new Set(itemsDirty);
     itemsDirty.clear();
     if (want.size) moved.add('card'); // their chats are waiting
     const need = new Set(ITEM_KINDS.filter(k => enabled[k] && (dirty.has(k) || moved.has(k))));
     let finished = false;
+    let remainingKinds = null;
+    const retryKinds = new Set();
     try {
         sync.itemScope = [...need]; // shown by syncState(), for checking what a sync looked at
-        if (!need.size) { finished = true; return; }
+        if (!need.size) {
+            finished = true;
+            if (ITEM_KINDS.every(k => !enabled[k] || itemsSweepDone.has(k))) { itemsFullAt = Date.now(); itemsSweepDone.clear(); }
+            return;
+        }
+        await hydrateItemCaches();
         const local = new Map([
             ...(need.has('preset') ? localPresets() : []), ...(need.has('card') ? localCards() : []),
             ...(need.has('wi') ? await localLorebooks() : []), ...(need.has('persona') ? localPersonas() : []),
@@ -6132,6 +6503,21 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
         const keys = [...new Set([...remote.keys(), ...local.keys(), ...tombs.keys()])].filter(k => need.has(kindOfKey(k)) && !followed(k))
             .sort((a, b) => (want.has(b) - want.has(a)) || (settled(a) - settled(b)));
         const deadline = auto ? Date.now() + 15_000 : Infinity;
+        // Check persona pictures in parallel (HEAD/cache) so many personas don't stall the serial loop.
+        const prefetchedPersonaImg = new Map();
+        if (need.has('persona')) {
+            const pItems = keys.map(k => local.get(k)).filter(L => L?.type === 'persona');
+            if (pItems.length > 1) {
+                const warmUntil = deadline - 4_000;
+                await runPool(pItems, 4, async L => {
+                    if (Date.now() >= warmUntil) return;
+                    try { prefetchedPersonaImg.set(L.id, (await readPersonaImage(L.id)).h); } catch { /* main loop reports errors */ }
+                });
+            }
+        }
+        const hashFor = L => (L.type === 'persona' && prefetchedPersonaImg.has(L.id)
+            ? personaHash(L.obj, prefetchedPersonaImg.get(L.id))
+            : itemHash(L));
         const cardsApplied = [];
         let personasApplied = 0;
         let i = 0;
@@ -6168,7 +6554,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                         await keepDeletedItem(L); out.itemsSent++; continue; // made again here since
                     }
                     // Cards and personas are never removed from this device without asking.
-                    if (L.type !== 'card' && L.type !== 'persona' && B && !B.deleted && (await itemHash(L)) === B.hash && !(await inUseHere(L))) {
+                    if (L.type !== 'card' && L.type !== 'persona' && B && !B.deleted && (await hashFor(L)) === B.hash && !(await inUseHere(L))) {
                         badgeApply(label);
                         await deleteItemLocally(L);
                         setItemBaseWritten(key, { deleted: true, rev: T.rev });
@@ -6184,7 +6570,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                 if (!R) {
                     if (!L) continue;
                     // Not in Dropbox yet (or deleted there): send it.
-                    await uploadItem(L, await itemHash(L), null);
+                    await uploadItem(L, await hashFor(L), null);
                     out.itemsSent++;
                     continue;
                 }
@@ -6229,7 +6615,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                         }
                         continue;
                     }
-                    const lh = await itemHash(L);
+                    const lh = await hashFor(L);
                     if (lh !== B.hash) { await uploadItem(L, lh, R.rev); out.itemsSent++; }
                     continue;
                 }
@@ -6241,13 +6627,13 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     // Not retried until Dropbox has another revision; a valid copy here is sent over it.
                     setItemBase(key, { rev: R.rev, hash: 'invalid' });
                     out.itemsInvalid.push(label);
-                    if (L) { await uploadItem(L, await itemHash(L), R.rev); out.itemsSent++; }
+                    if (L) { await uploadItem(L, await hashFor(L), R.rev); out.itemsSent++; }
                     continue;
                 }
                 if (R.type === 'persona' && content.obj?.name) R.label = `Persona: ${content.obj.name}`;
                 if (R.type === 'rx' && content.obj?.scriptName) R.label = `Regex: ${content.obj.scriptName}`;
                 if (R.type === 'cp' && content.obj?.name) R.label = `Connection profile: ${content.obj.name}`;
-                const lh = L ? await itemHash(L) : null;
+                const lh = L ? await hashFor(L) : null;
                 if (lh === content.hash) { setItemBase(key, { rev: R.rev, hash: lh }); continue; }
                 if (!L || (B && lh === B.hash)) {
                     badgeApply(L?.label ?? R.label);
@@ -6266,7 +6652,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     local: { count: 0 }, remote: { count: 0 },
                 });
             } catch (e) {
-                if (e?.stale) { out.retry = true; continue; } // cut on returning to the app: next round
+                if (e?.stale) { out.retry = true; retryKinds.add(kindOfKey(key)); continue; } // cut on returning to the app: next round
                 console.warn(LOG, 'item sync', key, e);
                 out.errors.push(`${label}: ${e?.message ?? e}`);
                 if (/Dropbox (ขอให้รอ|ยกเลิกสิทธิ์)/.test(String(e?.message))) break;
@@ -6288,31 +6674,49 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
         }
         finished = i >= keys.length;
         out.itemsMore = !finished;
+        if (!finished) {
+            remainingKinds = new Set();
+            for (let j = i; j < keys.length; j++) remainingKinds.add(kindOfKey(keys[j]));
+            if (need.has('rx') && Date.now() >= deadline) remainingKinds.add('rx');
+            for (const k of need) if (!remainingKinds.has(k) && !retryKinds.has(k)) itemsSweepDone.add(k);
+        }
         if (finished) {
             // Matched once, now gone from both sides: nothing left to compare.
             for (const [key, B] of Object.entries(bases)) {
                 if (key.includes(':') && need.has(kindOfKey(key)) && !B?.deleted && !remote.has(key) && !tombs.has(key) && !local.has(key)) setItemBase(key, null);
             }
-            if (ITEM_KINDS.every(k => !enabled[k] || need.has(k))) itemsFullAt = Date.now();
+            for (const k of need) if (!retryKinds.has(k)) itemsSweepDone.add(k);
+            if (ITEM_KINDS.every(k => !enabled[k] || itemsSweepDone.has(k))) {
+                itemsFullAt = Date.now();
+                itemsSweepDone.clear();
+            }
             // Item deletion markers older than MARKER_KEEP_DAYS this device has followed (nothing
             // here, base deleted at that marker), or whose item is back in Dropbox.
             // Only kinds compared this run have their local list read; the rest wait for a full run.
             if (prune && !ITEM_KINDS.every(k => !enabled[k] || need.has(k))) prune.done = false;
             if (prune) {
+                const oldTombs = [];
                 for (const [key, T] of tombs) {
                     if (!need.has(kindOfKey(key)) || !markerIsOld(T, prune)) continue;
                     const B = itemBase(key);
                     if (!remote.has(key) && !(B?.deleted && B.rev === T.rev && !local.has(key) && !deleted.has(key))) continue;
+                    oldTombs.push({ key, f: T });
+                }
+                if (oldTombs.length) {
                     syncProgress(`ล้างป้ายลบที่เก่ากว่า ${MARKER_KEEP_DAYS} วัน…`, 'ล้างป้ายลบเก่า');
-                    if (await pruneMarker(T, prune)) prune.items++;
-                    else if (prune.left <= 0) break;
+                    prune.items += await pruneMarkersBatch(oldTombs, prune);
                 }
             }
         } else if (prune) {
             prune.done = false;
         }
     } finally {
-        if (!finished) for (const k of dirty) itemsDirty.add(k); // cut short (time limit, error): look again next time
+        if (!finished) {
+            const redo = remainingKinds ?? dirty;
+            for (const k of redo) itemsDirty.add(k); // cut short (time limit, error): look again next time
+        }
+        for (const k of retryKinds) itemsDirty.add(k);
+        await flushItemCaches().catch(() => null);
     }
 }
 
