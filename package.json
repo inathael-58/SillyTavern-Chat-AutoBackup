@@ -1,0 +1,9 @@
+{
+  "name": "sillytavern-chat-autobackup",
+  "version": "2.16.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
