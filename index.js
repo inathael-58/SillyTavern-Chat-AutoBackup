@@ -19,7 +19,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const PREVIEW_LEN = 200;
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.13.5'; // keep in sync with manifest.json
+const VERSION = '2.14.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -146,6 +146,28 @@ const toast = {
     warn: (m, t, o) => globalThis.toastr?.warning(m, t ?? 'Chat Backup', o),
     err: (m, t) => globalThis.toastr?.error(m, t ?? 'Chat Backup'),
 };
+
+// In-memory cache for hot localStorage JSON maps (sync bases, item bases, cloud records,
+// deleted-here set) so loops never re-parse hundreds of KB of JSON on every item.
+const lsCache = new Map();
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('storage', e => {
+        if (!e.key) lsCache.clear();
+        else lsCache.delete(e.key);
+    });
+}
+function lsReadJson(key, fallback) {
+    if (lsCache.has(key)) return lsCache.get(key);
+    let val = null;
+    try { val = JSON.parse(localStorage.getItem(key) || 'null'); } catch { val = null; }
+    if (!val || typeof val !== 'object') val = typeof fallback === 'function' ? fallback() : fallback;
+    lsCache.set(key, val);
+    return val;
+}
+function lsWriteJson(key, val) {
+    lsCache.set(key, val);
+    localStorage.setItem(key, JSON.stringify(val));
+}
 
 // ---------------------------------------------------------------- compression
 
@@ -293,6 +315,16 @@ async function dbGetSigs(id) {
     });
 }
 
+async function dbGetSigsMany(ids) {
+    if (!ids.length) return [];
+    return withDb(async d => {
+        const tx = d.transaction(SIGS, 'readonly');
+        const store = tx.objectStore(SIGS);
+        const rows = await Promise.all(ids.map(id => reqP(store.get(id))));
+        return rows.filter(Boolean);
+    });
+}
+
 async function dbAllSigs() {
     return withDb(async d => {
         const tx = d.transaction(SIGS, 'readonly');
@@ -325,6 +357,7 @@ async function dbPayload(id) {
 
 async function dbDelete(ids) {
     if (!ids.length) return;
+    if (recentSnapText && ids.includes(recentSnapText.id)) recentSnapText = null;
     return withDb(async d => {
         const tx = d.transaction([META, PAYLOAD, SIGS], 'readwrite');
         for (const id of ids) {
@@ -337,6 +370,7 @@ async function dbDelete(ids) {
 }
 
 async function dbClearAll() {
+    recentSnapText = null;
     return withDb(async d => {
         const tx = d.transaction([META, PAYLOAD, SIGS], 'readwrite');
         for (const name of [META, PAYLOAD, SIGS]) tx.objectStore(name).clear();
@@ -527,6 +561,11 @@ function stableCreateDate(key) {
     return createDateByKey.get(key);
 }
 
+// Per-message hash cache keyed by ST's message object. Comparing `cached.j === j`
+// catches any in-place mutation while skipping all JS hashing on unchanged messages.
+const msgCaptureCache = new WeakMap(); // message object -> { j, mh, sig, syncKey }
+const swipesOfMsg = m => (Array.isArray(m?.swipes) && m.swipes.length ? m.swipes : [m?.mes ?? '']).map(x => String(x ?? ''));
+
 /**
  * Synchronously serialize the open chat into JSONL (same layout SillyTavern
  * writes to disk: header line for character chats, then one message per line).
@@ -560,14 +599,27 @@ function captureNow() {
     for (const m of messages) {
         const j = JSON.stringify(m);
         lines.push(j);
-        const mh = hash(String(m?.mes ?? ''));
-        msgs.push(msgSig(m, j, mh));
-        keys?.push(syncMsgKeyWith(m, mh));
+        const cached = m && typeof m === 'object' ? msgCaptureCache.get(m) : null;
+        if (cached && cached.j === j) {
+            msgs.push(cached.sig);
+            if (keys) {
+                if (cached.syncKey === undefined) cached.syncKey = syncMsgKeyWith(m, cached.mh);
+                keys.push(cached.syncKey);
+            }
+        } else {
+            const mh = hash(String(m?.mes ?? ''));
+            const sig = msgSig(m, j, mh);
+            const syncKey = keys ? syncMsgKeyWith(m, mh) : undefined;
+            msgs.push(sig);
+            if (keys) keys.push(syncKey);
+            if (m && typeof m === 'object') msgCaptureCache.set(m, { j, mh, sig, syncKey });
+        }
     }
     const jsonl = lines.join('\n');
     const sigs = { head, msgs };
     const parsedHead = keys && JSON.parse(h);
     const syncState = keys && { keys, sig: hash(keys.join('\n')), meta: metaSig(parsedHead), mk: metaKeySigs(parsedHead), count: keys.length };
+    const last = messages[messages.length - 1];
 
     return {
         info,
@@ -576,7 +628,8 @@ function captureNow() {
         hash: sigHash(sigs),
         count: messages.length,
         greetingOnly: isGreetingOnly(messages, c.chatMetadata ?? c.chat_metadata, info),
-        ...lastMsgInfo(messages[messages.length - 1]),
+        ...lastMsgInfo(last),
+        lastSwipes: swipesOfMsg(last),
         ts: Date.now(),
         syncState,
     };
@@ -608,6 +661,13 @@ function rememberSyncState(snapHash, st) {
     while (syncStateCache.size > 8) syncStateCache.delete(syncStateCache.keys().next().value);
 }
 
+// Last-message swipes of the newest stored snapshot per chat, so swiping avoids
+// reading and gunzipping the whole previous snapshot from IndexedDB.
+const lastSwipesByKey = new Map(); // key -> { id, swipes }
+// Most recently stored snapshot text (capped at 4 MB), so cloudTick running right
+// after store() (or on visibilitychange:hidden) avoids an IDB read + gunzip.
+let recentSnapText = null;         // { id, text }
+
 let pending = null;       // captured-but-not-yet-written snapshot
 let pendingTimer = null;
 let captureTimer = null;  // a burst of change events, captured once when it settles
@@ -625,14 +685,14 @@ function schedule() {
     const s = settings();
     if (!s.enabled) return;
     const info = currentChatInfo();
-    if (!info) { updateIndicator(); return; }
+    if (!info) { queueIndicatorUpdate(); return; }
     // If a snapshot for a different chat is still pending, write it now.
     if (captureKey && captureKey !== info.key) captureSettled();
     if (pending && pending.info.key !== info.key) flush();
     captureKey = info.key;
     clearTimeout(captureTimer);
     captureTimer = setTimeout(captureSettled, CAPTURE_SETTLE_MS);
-    updateIndicator();
+    queueIndicatorUpdate();
 }
 
 /** Capture the chat a burst of events was about, then wait `debounceSec` before writing it. */
@@ -644,7 +704,7 @@ function captureSettled() {
     if (!key) return;
     const snap = captureNow();
     // Another chat is open by now: the old one was saved by ST and is no longer in memory.
-    if (!snap || snap.info.key !== key) { updateIndicator(); return; }
+    if (!snap || snap.info.key !== key) { queueIndicatorUpdate(); return; }
     pending = snap;
     clearTimeout(pendingTimer);
     pendingTimer = setTimeout(flush, Math.max(0, Number(settings().debounceSec) || 0) * 1000);
@@ -666,7 +726,7 @@ function flush() {
         .finally(() => {
             const n = (inflightByKey.get(key) || 1) - 1;
             if (n > 0) inflightByKey.set(key, n); else inflightByKey.delete(key);
-            updateIndicator();
+            queueIndicatorUpdate();
         });
     return writing;
 }
@@ -684,6 +744,7 @@ async function store(snap, { force = false, reason = 'auto' } = {}) {
 
     if (!force && (lastHashByKey.get(info.key) === snap.hash || newest?.hash === snap.hash)) {
         lastHashByKey.set(info.key, snap.hash);
+        if (newest && snap.lastSwipes) lastSwipesByKey.set(info.key, { id: newest.id, swipes: snap.lastSwipes });
         return { skipped: true };
     }
 
@@ -729,6 +790,8 @@ async function store(snap, { force = false, reason = 'auto' } = {}) {
     };
     const id = await dbAdd(meta, packed, snap.sigs);
     if (snap.syncState) rememberSyncState(snap.hash, snap.syncState);
+    if (snap.lastSwipes) lastSwipesByKey.set(info.key, { id, swipes: snap.lastSwipes });
+    recentSnapText = snap.jsonl.length <= 4_000_000 ? { id, text: snap.jsonl } : null;
     if (mergeInto) await dbDelete([mergeInto.id]);
     lastHashByKey.set(info.key, snap.hash);
 
@@ -751,10 +814,9 @@ async function onlyLastSwipesGrew(prevMeta, snap) {
     for (let i = 0; i < n - 1; i++) if (A[i] !== B[i]) return false;
 
     const lastOf = t => { const s = String(t).trimEnd(); return JSON.parse(s.slice(s.lastIndexOf('\n') + 1)); };
-    const oldLast = lastOf(await snapshotText(prevMeta.id));
-    const newLast = lastOf(snap.jsonl);
-    const swipesOf = m => (Array.isArray(m.swipes) && m.swipes.length ? m.swipes : [m.mes ?? '']).map(x => String(x ?? ''));
-    const oldSw = swipesOf(oldLast), newSw = swipesOf(newLast);
+    const cached = lastSwipesByKey.get(prevMeta.key);
+    const oldSw = cached?.id === prevMeta.id ? cached.swipes : swipesOfMsg(lastOf(await snapshotText(prevMeta.id)));
+    const newSw = snap.lastSwipes ?? swipesOfMsg(lastOf(snap.jsonl));
     if (newSw.length < 2 || newSw.length < oldSw.length) return false;
     return oldSw.every((t, i) => newSw[i].startsWith(t));
 }
@@ -797,6 +859,7 @@ async function checkLoadedChat() {
 // ---------------------------------------------------------------- restore
 
 async function snapshotText(id) {
+    if (recentSnapText && recentSnapText.id === id) return recentSnapText.text;
     const rec = await dbPayload(id);
     if (!rec) throw new Error('ไม่พบข้อมูล snapshot');
     return await unpack(rec);
@@ -989,7 +1052,10 @@ async function renderBrowser() {
         if (document.getElementById('cab_modal') !== wrap) return;
 
         const sigsById = new Map();
-        try { for (const r of await dbAllSigs()) sigsById.set(r.id, r); } catch (e) { console.warn(LOG, e); }
+        try {
+            const sigRows = browserKey ? await dbGetSigsMany(rows.map(m => m.id)) : await dbAllSigs();
+            for (const r of sigRows) sigsById.set(r.id, r);
+        } catch (e) { console.warn(LOG, e); }
 
         // previous (older) snapshot of the same chat, and the one snapshot the pruner always keeps
         const prevById = new Map();
@@ -1119,7 +1185,7 @@ async function deleteBackupsOf(keys) {
     const ids = (await dbAllMeta()).filter(m => keySet.has(m.key)).map(m => m.id);
     await dbDelete(ids);
     // Forget the last saved hash, so a chat that still exists gets a fresh backup on the next check.
-    for (const k of keySet) lastHashByKey.delete(k);
+    for (const k of keySet) { lastHashByKey.delete(k); lastSwipesByKey.delete(k); }
     afterLocalDelete();
     return ids.length;
 }
@@ -1257,6 +1323,7 @@ async function openWipeAll() {
             await flush();
             await dbClearAll();
             lastHashByKey.clear();
+            lastSwipesByKey.clear();
             afterLocalDelete();
             toast.ok('ลบ backup ทั้งหมดในเบราว์เซอร์นี้แล้ว');
             close();
@@ -1422,27 +1489,41 @@ function resetIndicatorPosition() {
 }
 
 let palette = null; // theme-palette.js handle
+let lastIndicatorStyle = null;
+let indicatorTimer = null;
 
-function applyIndicatorStyle(el = document.getElementById('cab_indicator')) {
+function queueIndicatorUpdate() {
+    if (indicatorTimer) return;
+    indicatorTimer = setTimeout(() => { indicatorTimer = null; updateIndicator(); }, 60);
+}
+
+function applyIndicatorStyle(el = document.getElementById('cab_indicator'), { force = false } = {}) {
     if (!el) return;
     const s = settings();
     const size = clamp(Number(s.indicatorFontSize) || DEFAULTS.indicatorFontSize, 8, 40);
+    const own = (key, which) => (s[key] === 'custom' ? s.indicatorColors?.[which] || DEFAULTS.indicatorColors[which] : null);
+    const fg = own('indicatorTextColor', 'text'), bg = own('indicatorBgColor', 'bg');
+    const op = clamp(Number.isFinite(Number(s.indicatorBgOpacity)) ? Number(s.indicatorBgOpacity) : DEFAULTS.indicatorBgOpacity, 0, 100);
+    const pal = palette?.current ?? null;
+    const sig = `${size}|${fg ?? ''}|${bg ?? ''}|${op}`;
+    if (!force && lastIndicatorStyle && lastIndicatorStyle.el === el && lastIndicatorStyle.pal === pal && lastIndicatorStyle.sig === sig) return;
+    lastIndicatorStyle = { el, pal, sig };
     el.style.setProperty('--cab-font-size', `${size}px`);
     // adaptive colours from the theme palette, readable on the button's background (float-colors.js)
-    const own = (key, which) => (s[key] === 'custom' ? s.indicatorColors?.[which] || DEFAULTS.indicatorColors[which] : null);
-    const c = floatColors(palette?.current, { fg: own('indicatorTextColor', 'text'), bg: own('indicatorBgColor', 'bg') });
+    const c = floatColors(pal, { fg, bg });
     const prop = (k, v) => (v ? el.style.setProperty(k, v) : el.style.removeProperty(k));
     prop('--cab-fg', c?.fg);
     prop('--cab-bg', c?.bg);
     prop('--cab-muted', c?.muted);
     prop('--cab-line', c?.border);
     prop('--cab-danger', c?.danger);
-    const op = Number(s.indicatorBgOpacity);
-    el.style.setProperty('--cab-bg-op', `${clamp(Number.isFinite(op) ? op : DEFAULTS.indicatorBgOpacity, 0, 100)}%`);
+    el.style.setProperty('--cab-bg-op', `${op}%`);
     placeIndicator(el); // size change moves the edges
 }
 
 async function updateIndicator() {
+    clearTimeout(indicatorTimer);
+    indicatorTimer = null;
     const seq = ++indicatorSeq;
     const el = ensureIndicator();
     const s = settings();
@@ -1532,7 +1613,7 @@ function dropboxStateFor(key, list) {
 // Last known Dropbox copy per chat. Kept outside the snapshot list because the
 // uploaded snapshot itself may later be merged or pruned away.
 function cloudRecords() {
-    try { return JSON.parse(localStorage.getItem('cab_cloud_state') || '{}') || {}; } catch { return {}; }
+    return lsReadJson('cab_cloud_state', () => ({}));
 }
 function cloudRecord(key) { return cloudRecords()[key] || null; }
 function setCloudRecord(key, rec) {
@@ -1540,7 +1621,7 @@ function setCloudRecord(key, rec) {
         const all = cloudRecords();
         if (all[key] && all[key].ts > rec.ts) return;
         all[key] = rec;
-        localStorage.setItem('cab_cloud_state', JSON.stringify(all));
+        lsWriteJson('cab_cloud_state', all);
     } catch { /* storage unavailable: meta.cloud still covers the common case */ }
 }
 
@@ -2120,7 +2201,7 @@ async function reloadWithFreshFiles() {
 const DBX_API = 'https://api.dropboxapi.com';
 const DBX_CONTENT = 'https://content.dropboxapi.com';
 const cloud = {
-    token: '', tokenExp: 0,
+    token: '', tokenExp: 0, tokenPromise: null,
     running: false, again: null, lockHeld: false,
     yieldAt: 0, // when a sync last asked for Dropbox: the upload stops after the chat it is on
     lastAt: new Map(),       // key -> ms of this session's last upload (per-chat pacing)
@@ -2135,6 +2216,9 @@ const cloud = {
     // Chats held back (key -> { hash, at, why, kind }): looked at again only when the snapshot
     // changes, a sync ran, or after HELD_RECHECK_MS — not every tick, each one a full download.
     held: new Map(),
+    // Short retries for TauriTavern cold-swipe chats waiting for disk save to catch up.
+    coldRetries: new Map(),
+    coldRetryTimer: null,
 };
 const HELD_RECHECK_MS = 10 * 60_000;
 
@@ -2249,27 +2333,31 @@ async function fetchTimeout(url, init = {}, ms = 60_000) {
 
 async function dbxToken() {
     if (cloud.token && Date.now() < cloud.tokenExp - 60_000) return cloud.token;
-    const d = dbxSettings();
-    if (!d.refreshToken) throw new Error('ยังไม่ได้เชื่อมต่อ Dropbox');
-    const res = await fetchTimeout(`${DBX_API}/oauth2/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: d.refreshToken, client_id: d.appKey }),
-    });
-    if (!res.ok) {
-        const msg = await dbxError(res);
-        if (/invalid_grant|invalid_client/.test(msg)) {
-            d.refreshToken = '';
-            saveSettings();
-            renderDbxPanel();
-            throw new Error('Dropbox ยกเลิกสิทธิ์แล้ว — ต้องเชื่อมต่อใหม่');
+    if (cloud.tokenPromise) return cloud.tokenPromise;
+    cloud.tokenPromise = (async () => {
+        const d = dbxSettings();
+        if (!d.refreshToken) throw new Error('ยังไม่ได้เชื่อมต่อ Dropbox');
+        const res = await fetchTimeout(`${DBX_API}/oauth2/token`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: d.refreshToken, client_id: d.appKey }),
+        });
+        if (!res.ok) {
+            const msg = await dbxError(res);
+            if (/invalid_grant|invalid_client/.test(msg)) {
+                d.refreshToken = '';
+                saveSettings();
+                renderDbxPanel();
+                throw new Error('Dropbox ยกเลิกสิทธิ์แล้ว — ต้องเชื่อมต่อใหม่');
+            }
+            throw new Error(`ขอสิทธิ์ Dropbox ไม่สำเร็จ: ${msg}`);
         }
-        throw new Error(`ขอสิทธิ์ Dropbox ไม่สำเร็จ: ${msg}`);
-    }
-    const j = await res.json();
-    cloud.token = j.access_token;
-    cloud.tokenExp = Date.now() + (Number(j.expires_in) || 14_400) * 1000;
-    return cloud.token;
+        const j = await res.json();
+        cloud.token = j.access_token;
+        cloud.tokenExp = Date.now() + (Number(j.expires_in) || 14_400) * 1000;
+        return cloud.token;
+    })();
+    try { return await cloud.tokenPromise; } finally { cloud.tokenPromise = null; }
 }
 
 async function dbxFetch(url, init = {}, retry = true) {
@@ -2320,6 +2408,9 @@ async function dbxUpload(path, blob, ts, mode = 'overwrite') {
     });
     if (!res.ok) throw new Error(await dbxError(res));
     const meta = await res.json();
+    // Recreating a path we deleted earlier in this session: a later remote delete must be seen.
+    watch.ownGone.delete(String(path).toLowerCase());
+    if (meta?.path_lower) watch.ownGone.delete(String(meta.path_lower).toLowerCase());
     noteOwn(meta);
     return meta;
 }
@@ -2405,11 +2496,46 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
             let mine = syncStateCache.get(m.hash) ?? null;
             if (text.includes('"tt_swipe_cold"')) {
                 // TauriTavern "load historical swipes on demand": the chat in memory lacks older
-                // swipes, so send the server's full file instead of the snapshot.
+                // swipes, so send the server's full file instead of the snapshot. Flush the open
+                // chat first and verify disk caught up so edits/swipes aren't dropped or held 10 min.
                 const t = syncTargetOf(m.type, m.type === 'group' ? m.groupId : m.avatar, m.chatId);
+                const isOpen = currentChatInfo()?.key === m.key;
+                if (isOpen && isGenerating()) {
+                    cloud.pending--;
+                    clearTimeout(cloud.coldRetryTimer);
+                    cloud.coldRetryTimer = setTimeout(() => cloudTick({ fast: true }), 5_000);
+                    continue;
+                }
+                if (isOpen) {
+                    try { await ctx().saveChat?.(); } catch (e) { console.warn(LOG, 'saveChat', e); }
+                }
                 const arr = t.missing ? [] : await serverChat(t);
                 mine = chatState(arr);
-                if (mine.count < m.count) { hold('อ่านแชทฉบับเต็มจากเซิร์ฟเวอร์ไม่ได้'); continue; }
+                let behind = mine.count < m.count;
+                if (!behind && isOpen) {
+                    const snapList = parseJsonl(text);
+                    const snapMsgs = snapList.length && !('mes' in snapList[0]) ? snapList.slice(1) : snapList;
+                    if (mine.count === snapMsgs.length) {
+                        behind = snapMsgs.some((sm, idx) =>
+                            String(sm?.mes ?? '') !== String(mine.msgs[idx]?.mes ?? '')
+                            || (Number(sm?.swipe_id) || 0) !== (Number(mine.msgs[idx]?.swipe_id) || 0));
+                    }
+                }
+                if (behind) {
+                    const prev = cloud.coldRetries.get(m.key);
+                    const tries = prev && prev.hash === m.hash ? prev.n + 1 : 1;
+                    if (tries <= 3) {
+                        cloud.coldRetries.set(m.key, { hash: m.hash, n: tries });
+                        cloud.pending--;
+                        clearTimeout(cloud.coldRetryTimer);
+                        cloud.coldRetryTimer = setTimeout(() => cloudTick({ fast: true }), 5_000);
+                        continue;
+                    }
+                    cloud.coldRetries.delete(m.key);
+                    hold('อ่านแชทฉบับเต็มจากเซิร์ฟเวอร์ไม่ได้');
+                    continue;
+                }
+                cloud.coldRetries.delete(m.key);
                 text = toJsonl(arr);
             }
             const blob = new Blob([text], { type: 'application/octet-stream' });
@@ -2422,6 +2548,7 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
                 const markSent = async () => {
                     m.cloud = Date.now();
                     await dbMarkCloud(m.id, m.cloud);
+                    if (recentSnapText?.id === m.id) recentSnapText = null;
                     doneUnsent(m.key);
                     setCloudRecord(m.key, { ts: m.cloud, count: m.count });
                     cloud.pending--;
@@ -2493,10 +2620,11 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
             setSyncBase(m.key, { rev: up.rev, sig: mine.sig, meta: mine.meta, mk: mine.mk });
             m.cloud = Date.now();
             await dbMarkCloud(m.id, m.cloud);
+            if (recentSnapText?.id === m.id) recentSnapText = null;
             doneUnsent(m.key);
             setCloudRecord(m.key, { ts: m.cloud, count: m.count });
             cloud.lastAt.set(m.key, m.cloud);
-            updateIndicator();
+            queueIndicatorUpdate();
             cloud.lastOk = m.cloud;
             cloud.pending--;
             renderDbxStatus();
@@ -2813,14 +2941,14 @@ const AUTO_KINDS = ['forward', 'changed', 'create', 'meta', 'remove'];
 
 function syncStoreKey() { return `cab_sync_base:${dbxSettings().appKey || ''}`; }
 function syncBases() {
-    try { return JSON.parse(localStorage.getItem(syncStoreKey()) || '{}') || {}; } catch { return {}; }
+    return lsReadJson(syncStoreKey(), () => ({}));
 }
 function syncBase(key) { return syncBases()[key] || null; }
 function setSyncBase(key, rec) {
     try {
         const all = syncBases();
         if (rec) all[key] = rec; else delete all[key];
-        localStorage.setItem(syncStoreKey(), JSON.stringify(all));
+        lsWriteJson(syncStoreKey(), all);
     } catch { /* storage unavailable: every sync just compares contents again */ }
 }
 
@@ -3043,7 +3171,7 @@ async function settleOpenChat(t) {
  *   push                         — only this side changed the header: send it to Dropbox
  *   conflict · shorter · gone · new — the user decides
  */
-async function syncClassify(f, t) {
+async function syncClassify(f, t, { keepData = false } = {}) {
     const known = syncBase(t.key);
     const base = known?.deleted ? null : known; // deleted here before, now back in Dropbox: a new chat
     if (base && base.rev === f.rev) return null;
@@ -3057,35 +3185,41 @@ async function syncClassify(f, t) {
         setSyncBase(t.key, { rev: f.rev, sig: remote.sig, meta: base.meta, mk: base.mk });
         return null;
     }
-    const local = chatState(await serverChat(t));
+    const localArr = await serverChat(t);
+    const local = chatState(localArr);
     const item = {
         t, rev: f.rev, path: f.path_lower, when: Date.parse(f.client_modified) || Date.parse(f.server_modified) || 0,
         remote: { count: remote.count, sig: remote.sig, keys: remote.keys, meta: remote.meta },
         local: { count: local.count, sig: local.sig, keys: local.keys, meta: local.meta },
     };
     const agree = () => { setSyncBase(t.key, { rev: f.rev, sig: remote.sig, meta: remote.meta ?? local.meta, mk: remote.mk ?? local.mk }); return null; };
+    const autoItem = kind => (keepData
+        ? { ...item, kind, _prefetched: { remoteText, remote, localArr, local } }
+        : { ...item, kind });
 
     if (!local.count) {
         if (base && !base.skipped) return { ...item, kind: 'gone' };
         const since = Number(dbxSettings().syncSince) || 0;
-        return { ...item, kind: !base && since && (Date.parse(f.server_modified) || 0) >= since ? 'create' : 'new' };
+        const kind = !base && since && (Date.parse(f.server_modified) || 0) >= since ? 'create' : 'new';
+        return kind === 'create' ? autoItem(kind) : { ...item, kind };
     }
     if (local.sig === remote.sig) {
         if (metaEq(local.meta, remote.meta)) return agree();
         // Same messages, different chat metadata (memory, variables… kept by extensions).
         // Only this side changed it (a Chat Lore link removed, an extension's data…). Nothing
         // else uploads a header-only change of a chat that isn't open, so send it now.
-        if (base && !base.skipped && base.meta === remote.meta) return { ...item, kind: 'push' };
-        return { ...item, kind: 'meta' };
+        if (base && !base.skipped && base.meta === remote.meta) return autoItem('push');
+        return autoItem('meta');
     }
     // Unchanged here since we last matched: whatever Dropbox has now is the other side's
     // doing — including deleted messages, which the prefix tests below can't tell apart.
     if (base && !base.skipped && base.sig === local.sig) {
-        if (isAncestor(local, remote)) return { ...item, kind: 'forward' };
-        return { ...item, kind: local.count >= 6 && remote.count < local.count * 0.6 ? 'shorter' : 'changed' };
+        if (isAncestor(local, remote)) return autoItem('forward');
+        const kind = local.count >= 6 && remote.count < local.count * 0.6 ? 'shorter' : 'changed';
+        return kind === 'changed' ? autoItem(kind) : { ...item, kind };
     }
     if (isAncestor(remote, local)) return agree(); // only this side moved on; the upload sends it
-    if (isAncestor(local, remote)) return { ...item, kind: 'forward' };
+    if (isAncestor(local, remote)) return autoItem('forward');
     // Exactly what this browser once uploaded? Then the server copy grew out of it.
     const rHash = jsonlHash(remoteText);
     if (rHash && (await dbMetaByKey(t.key)).some(m => m.hash === rHash)) return agree();
@@ -3093,12 +3227,13 @@ async function syncClassify(f, t) {
 }
 
 /** A deletion marker from another device: delete here if untouched since the last sync, otherwise ask. */
-async function syncClassifyDeleted(f, t) {
+async function syncClassifyDeleted(f, t, { keepData = false } = {}) {
     const base = syncBase(t.key);
     if (base?.deleted && base.rev === f.rev) return null;
     const done = () => { setSyncBase(t.key, { deleted: true, rev: f.rev }); return null; };
     if (t.missing) return done();
-    const local = chatState(await serverChat(t));
+    const localArr = await serverChat(t);
+    const local = chatState(localArr);
     if (!local.count) return done();
     let untouched = base && !base.deleted && !base.skipped && base.sig === local.sig && metaEq(base.meta, local.meta);
     if (!untouched) {
@@ -3106,24 +3241,29 @@ async function syncClassifyDeleted(f, t) {
         try { untouched = !!local.sig && JSON.parse(await dbxDownloadText(`rev:${f.rev}`))?.sig === local.sig; } catch { /* older marker */ }
     }
     const isOpen = currentChatInfo()?.key === t.key;
+    const kind = untouched && !isOpen ? 'remove' : 'deleted';
     return {
         t, rev: f.rev, path: f.path_lower, when: Date.parse(f.server_modified) || 0,
         remote: { count: 0, sig: '', keys: [], meta: null },
         local: { count: local.count, sig: local.sig, keys: local.keys, meta: local.meta },
-        kind: untouched && !isOpen ? 'remove' : 'deleted',
+        kind,
+        ...(keepData && kind === 'remove' ? { _prefetched: { localArr } } : {}),
     };
 }
 
 /** Write the Dropbox version into the server (the server's copy is kept as a snapshot first). */
-async function syncUseRemote(item, { asNewChat = false } = {}) {
+async function syncUseRemote(item, { asNewChat = false, prefetched = null } = {}) {
     const t = asNewChat ? { ...item.t, chatId: `${item.t.chatId} (Dropbox ${fileStamp(Date.now())})` } : item.t;
     if (asNewChat) t.key = `${t.type === 'group' ? 'g' : 'c'}:${t.type === 'group' ? t.groupId : t.avatar}:${t.chatId}`;
     const isOpen = asNewChat ? false : await settleOpenChat(t);
-    const remoteText = await dbxDownloadText(`rev:${item.rev}`);
-    const remote = chatState(parseJsonl(remoteText));
+    // Dropbox revisions (`rev:...`) are immutable, so prefetched remote content is always exact.
+    const remoteText = prefetched?.remoteText ?? await dbxDownloadText(`rev:${item.rev}`);
+    const remote = prefetched?.remote ?? chatState(parseJsonl(remoteText));
     if (!remote.count) throw new Error('ไฟล์บน Dropbox ว่างเปล่า');
-    const localArr = asNewChat ? [] : await serverChat(t);
-    const local = chatState(localArr);
+    // For the open chat, re-read the server copy after settling in case it changed mid-download.
+    const reuseLocal = !asNewChat && !isOpen && !!prefetched?.localArr;
+    const localArr = asNewChat ? [] : (reuseLocal ? prefetched.localArr : await serverChat(t));
+    const local = reuseLocal && prefetched.local ? prefetched.local : chatState(localArr);
     // Chat metadata: Dropbox's, unless this side changed it too since the last match — then
     // merge per key (see mergeChatMeta).
     const base = asNewChat ? null : syncBase(t.key);
@@ -3153,11 +3293,12 @@ async function syncUseRemote(item, { asNewChat = false } = {}) {
 }
 
 /** Send the server's version to Dropbox (only if Dropbox is still at the revision the user looked at). */
-async function syncUseLocal(item) {
+async function syncUseLocal(item, { prefetched = null } = {}) {
     const t = item.t;
-    await settleOpenChat(t);
-    const arr = await serverChat(t);
-    const st = chatState(arr);
+    const isOpen = await settleOpenChat(t);
+    const reuseLocal = !isOpen && !!prefetched?.localArr;
+    const arr = reuseLocal ? prefetched.localArr : await serverChat(t);
+    const st = reuseLocal && prefetched.local ? prefetched.local : chatState(arr);
     if (!st.count) throw new Error('แชทนี้ไม่มีในเซิร์ฟเวอร์แล้ว');
     const text = toJsonl(arr);
     let up;
@@ -3204,11 +3345,11 @@ async function syncDeleteEverywhere(t, { path = dbxPathOf(t), note = {} } = {}) 
 }
 
 /** Delete the chat on this server because another device deleted it (its content is kept as a snapshot). */
-async function syncDeleteLocal(item) {
+async function syncDeleteLocal(item, { prefetched = null } = {}) {
     const t = item.t;
     if (currentChatInfo()?.key === t.key) throw new Error(`แชท "${t.chatId}" เปิดอยู่ — เปิดแชทอื่นก่อนแล้วค่อยลบ`);
     const c = ctx();
-    const arr = await serverChat(t);
+    const arr = prefetched?.localArr ?? await serverChat(t);
     if (arr.length) await addSnapshotText(t, toJsonl(arr), { source: 'before-delete', cloud: Date.now() });
     const [url, body] = t.type === 'group'
         ? ['/api/chats/group/delete', { id: t.chatId }]
@@ -3308,10 +3449,11 @@ async function rekeySnapshots(oldKey, newT) {
         });
     }
     if (lastHashByKey.has(oldKey)) { lastHashByKey.set(newT.key, lastHashByKey.get(oldKey)); lastHashByKey.delete(oldKey); }
+    if (lastSwipesByKey.has(oldKey)) { lastSwipesByKey.set(newT.key, lastSwipesByKey.get(oldKey)); lastSwipesByKey.delete(oldKey); }
     if (greetingOnlyKeys.delete(oldKey)) greetingOnlyKeys.add(newT.key);
     try {
         const all = cloudRecords();
-        if (all[oldKey]) { all[newT.key] = all[oldKey]; delete all[oldKey]; localStorage.setItem('cab_cloud_state', JSON.stringify(all)); }
+        if (all[oldKey]) { all[newT.key] = all[oldKey]; delete all[oldKey]; lsWriteJson('cab_cloud_state', all); }
     } catch { /* ignore */ }
 }
 
@@ -3718,14 +3860,17 @@ async function syncPull({ auto = false, only = null, quiet = false } = {}) {
             const cardsThere = new Set(files.map(f => String(f.path_lower || '')).filter(p => p.startsWith('/cards/')));
             const inDropbox = new Set(parsed.filter(p => p && !p.tomb).map(p => p.t.key));
             if (!only) sync.dbxCounts = dropboxCounts(files, parsed);
-            // Only chat files and chat deletion markers this device hasn't followed yet: cards,
-            // lorebooks, presets… are checked above, and a marker already followed costs nothing.
+            // Only chat files and chat deletion markers this device hasn't matched yet: cards,
+            // lorebooks, presets… are checked above, and already-matched chats/markers cost nothing.
             const todo = [];
+            const bases = syncBases();
             for (let i = 0; i < files.length; i++) {
                 const p = parsed[i];
                 if (!p) continue;
                 if (p.tomb && inDropbox.has(p.t.key)) continue; // the chat came back since: it wins
-                if (p.tomb) { const B = syncBase(p.t.key); if (B?.deleted && B.rev === files[i].rev) continue; }
+                const B = bases[p.t.key];
+                if (p.tomb) { if (B?.deleted && B.rev === files[i].rev) continue; }
+                else if (!p.t.missing && B && !B.deleted && B.rev === files[i].rev) continue;
                 todo.push(i);
             }
             // Newest first: the chat just made or continued on the other device is the one about to be opened.
@@ -3747,12 +3892,16 @@ async function syncPull({ auto = false, only = null, quiet = false } = {}) {
                 const waiting = auto && sync.decisions.find(x => x.t.key === t.key && x.rev === files[i].rev);
                 if (waiting) { out.decisions.push({ ...waiting, t }); continue; }
                 try {
-                    const item = tomb ? await syncClassifyDeleted(files[i], t) : await syncClassify(files[i], t);
+                    const item = tomb
+                        ? await syncClassifyDeleted(files[i], t, { keepData: true })
+                        : await syncClassify(files[i], t, { keepData: true });
                     if (!item) continue;
-                    if (item.kind === 'push') { await syncUseLocal(item); continue; }
+                    const prefetched = item._prefetched;
+                    delete item._prefetched;
+                    if (item.kind === 'push') { await syncUseLocal(item, { prefetched }); continue; }
                     if (AUTO_KINDS.includes(item.kind)) {
                         badgeApply(t.label);
-                        await (item.kind === 'remove' ? syncDeleteLocal(item) : syncUseRemote(item));
+                        await (item.kind === 'remove' ? syncDeleteLocal(item, { prefetched }) : syncUseRemote(item, { prefetched }));
                         out.applied.push(item);
                     } else {
                         out.decisions.push(item);
@@ -3936,7 +4085,8 @@ async function syncCheck({ visible = false } = {}) {
     noteCardListChange();
     if (!watch.cursor || watch.localDirty || syncRetryDue()) { syncSoon(visible ? 300 : 0, { quiet: !visible }); return; }
     if (visible) setBadge('check', '', { quiet: false });
-    let changed = false, cursor = watch.cursor;
+    const startCursor = watch.cursor;
+    let changed = false, cursor = startCursor;
     try {
         for (;;) {
             const page = await dbxRpc('files/list_folder/continue', { cursor });
@@ -3955,7 +4105,7 @@ async function syncCheck({ visible = false } = {}) {
         syncSoon(0, { quiet: !visible });
         return;
     }
-    watch.cursor = cursor;
+    if (watch.cursor === startCursor) watch.cursor = cursor;
     if (visible) setBadge('done', 'ไม่มีอะไรเปลี่ยน', { ms: 1500 });
 }
 
@@ -4169,7 +4319,7 @@ function watchLocalSaves() {
         const p = orig.apply(this, arguments);
         try {
             const url = typeof input === 'string' ? input : input?.url ?? String(input);
-            noteRequest(url, init?.body, p.then(r => !!r?.ok));
+            if (/\/api\//.test(url)) noteRequest(url, init?.body, p.then(r => !!r?.ok, () => false));
         } catch { /* never break ST's request */ }
         return p;
     };
@@ -4184,7 +4334,7 @@ function watchLocalSaves() {
         };
         XHR.send = function (body) {
             try {
-                if (this.cabUrl) {
+                if (this.cabUrl && /\/api\//.test(this.cabUrl)) {
                     const done = new Promise(res => this.addEventListener('loadend', () => res(this.status >= 200 && this.status < 300)));
                     noteRequest(this.cabUrl, body, done);
                 }
@@ -4603,14 +4753,14 @@ const cardHashCache = new Map();       // avatar -> { fp, hash }
 
 function itemStoreKey() { return `cab_item_base:${dbxSettings().appKey || ''}`; }
 function itemBases() {
-    try { return JSON.parse(localStorage.getItem(itemStoreKey()) || '{}') || {}; } catch { return {}; }
+    return lsReadJson(itemStoreKey(), () => ({}));
 }
 function itemBase(key) { return itemBases()[key] || null; }
 function setItemBase(key, rec) {
     try {
         const all = itemBases();
         if (rec) all[key] = rec; else delete all[key];
-        localStorage.setItem(itemStoreKey(), JSON.stringify(all));
+        lsWriteJson(itemStoreKey(), all);
     } catch { /* storage unavailable: items just get compared again */ }
 }
 
@@ -4760,8 +4910,10 @@ function localCards() {
 
 /** Hash of a card's content (its "data"), the same whether read from ST or from an exported PNG. */
 function cardDataHash(card) {
-    const data = structuredClone(card?.data ?? card ?? {});
-    if (data.extensions) delete data.extensions.fav; // per-user, cleared on export
+    const raw = card?.data ?? card ?? {};
+    const data = raw?.extensions && 'fav' in raw.extensions
+        ? { ...raw, extensions: { ...raw.extensions, fav: undefined } } // per-user, cleared on export
+        : raw;
     return hash(stableJson(lean(data)));
 }
 
@@ -5267,10 +5419,11 @@ function applyRegex(id, obj) {
 // another letter case, or a list not loaded yet) must not.
 function deletedHereKey() { return `cab_deleted_here:${dbxSettings().appKey || ''}`; }
 function deletedHere() {
-    try { return new Set(JSON.parse(localStorage.getItem(deletedHereKey()) || '[]')); } catch { return new Set(); }
+    const arr = lsReadJson(deletedHereKey(), () => []);
+    return new Set(Array.isArray(arr) ? arr : []);
 }
 function setDeletedHere(set) {
-    try { localStorage.setItem(deletedHereKey(), JSON.stringify([...set])); } catch { /* storage unavailable: the deletion just isn't passed on */ }
+    try { lsWriteJson(deletedHereKey(), [...set]); } catch { /* storage unavailable: the deletion just isn't passed on */ }
 }
 function noteDeletedHere(key) {
     if (/^(card|persona|wi|p):./.test(key)) { const set = deletedHere(); set.add(key); setDeletedHere(set); }
@@ -5426,7 +5579,12 @@ async function inUseHere(item) {
         const c = ctx();
         return c.characterId !== undefined && c.characters?.[c.characterId]?.avatar === item.avatar;
     }
-    if (item.type === 'persona') return (await stPersonas())?.user_avatar === item.id;
+    if (item.type === 'persona') {
+        const mod = await stPersonas();
+        if (mod && typeof mod.user_avatar === 'string') return mod.user_avatar === item.id;
+        const c = ctx(), pu = c.powerUserSettings;
+        return pu?.default_persona === item.id || (!!c.name1 && pu?.personas?.[item.id] === c.name1);
+    }
     if (item.type === 'preset') { try { return presetManager(item.apiId)?.getSelectedPresetName?.() === item.name; } catch { return false; } }
     return false;
 }
@@ -6123,6 +6281,11 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
         if (need.has('rx') && Date.now() < deadline) {
             try { await syncRegexOrder(regexOrder, out); } catch (e) { out.errors.push(`ลำดับ regex: ${e?.message ?? e}`); }
         }
+        // Flush settings.json right away when the sync updated personas, regex or connection profiles,
+        // so switching apps on iOS doesn't beat ST's ~1 s debounced save.
+        if (unsavedHere.size && typeof ctx().saveSettings === 'function') {
+            try { await ctx().saveSettings(); } catch (e) { console.warn(LOG, 'saveSettings', e); }
+        }
         finished = i >= keys.length;
         out.itemsMore = !finished;
         if (finished) {
@@ -6392,7 +6555,7 @@ function wirePockyPanel() {
 async function init() {
     // สีที่อ่านออกเสมอ: แผงข้อมูลทึบ สีเน้นตัดกับพื้นจริง (ดู theme-palette.js)
     // ป้ายสถานะลอยแบบ "ปรับตามธีม" ก็ดึงสีจากชุดนี้ (float-colors.js) แล้วคำนวณใหม่เมื่อเปลี่ยนธีม
-    try { palette = installThemePalette({ prefix: 'cab' }); palette.onChange(() => applyIndicatorStyle()); } catch (err) { console.warn('[Chat Auto Backup] theme palette', err); }
+    try { palette = installThemePalette({ prefix: 'cab' }); palette.onChange(() => applyIndicatorStyle(undefined, { force: true })); } catch (err) { console.warn('[Chat Auto Backup] theme palette', err); }
     settings();
     renderSettings();
     wireEvents();

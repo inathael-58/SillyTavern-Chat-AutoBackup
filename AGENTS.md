@@ -1,6 +1,6 @@
 # Chat Auto Backup — handoff for coding agents
 
-Repo `inathael-58/SillyTavern-Chat-AutoBackup` (public) · SillyTavern extension · version **2.13.5** · default branch `main` · handoff written 2026-12-09.
+Repo `inathael-58/SillyTavern-Chat-AutoBackup` (public) · SillyTavern extension · version **2.14.0** · default branch `main` · handoff written 2026-12-09.
 
 The README is the user guide (Thai). This file is for whoever changes the code.
 
@@ -41,6 +41,7 @@ IndexedDB (snapshots). localStorage `cab_cloud_state`, `cab_dbx_verifier` (Dropb
 
 ## Latest changes (newest first)
 
+- 2026-12-15 Speed up sync and capture, and harden TauriTavern cold-swipe uploads (2.14.0)
 - 2026-12-10 Keep a persona applied by the sync when the app closes before ST saves it (2.13.5)
 - 2026-12-07 Stop deleted cards coming back after a trip to another device (2.13.4)
 - 2026-12-03 Keep a card deletion when the sync runs before the list reloads (2.13.3)
