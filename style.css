@@ -104,6 +104,7 @@
 #cab_modal .cab_close { width: auto; margin: 0; flex-shrink: 0; }
 #cab_modal .cab_list { overflow-y: auto; overscroll-behavior: contain; padding: 6px 10px; flex: 1 1 auto; min-height: 0; }
 #cab_modal .cab_empty { padding: 24px; text-align: center; opacity: 0.7; }
+#cab_modal .cab_empty .menu_button { display: inline-flex; width: auto; max-width: 100%; box-sizing: border-box; margin: 2px; padding: 6px 12px; }
 #cab_modal .cab_row {
     display: flex;
     gap: 10px;
@@ -249,8 +250,10 @@
 #cab_modal .cab_problem h4 { margin: 4px 0 6px; color: var(--SmartThemeQuoteColor, #e18a24); }
 #cab_modal .cab_problem p { margin: 0 0 8px; line-height: 1.45; }
 #cab_modal .cab_problem code { overflow-wrap: anywhere; }
-#cab_modal .cab_problem .cab_buttons { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
-#cab_modal .cab_problem .menu_button { width: auto; margin: 0; padding: 6px 12px; }
+#cab_modal .cab_buttons { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
+#cab_modal .cab_buttons .menu_button,
+#cab_modal .cab_problem .menu_button { width: auto; max-width: 100%; box-sizing: border-box; white-space: normal; margin: 0; padding: 6px 12px; }
+#cab_modal .cab_buttons .cab_primary,
 #cab_modal .cab_problem .cab_primary { border-color: var(--SmartThemeQuoteColor, #e18a24); font-weight: 700; }
 #cab_modal .menu_button.disabled { opacity: 0.5; pointer-events: none; }
 #cab_modal .cab_linkish { cursor: pointer; text-decoration: underline; }
@@ -330,7 +333,12 @@
 .cab_settings .cab_danger, #cab_modal .cab_danger { border-color: #d05050; color: #e06060; }
 .cab_settings .cab_danger.disabled, #cab_modal .cab_danger.disabled { opacity: 0.45; pointer-events: none; }
 #cab_modal .cab_foot .cab_danger { display: inline-flex; gap: 6px; align-items: center; width: auto; margin: 6px 0 0; padding: 4px 10px; font-size: 1.15em; }
-#cab_modal .cab_foot:has(.cab_danger) { opacity: 1; }
+#cab_modal .cab_foot:has(.cab_danger, .cab_buttons) { opacity: 1; }
+#cab_modal .cab_foot:has(.cab_buttons) { max-height: 40vh; max-height: 40dvh; overflow-y: auto; overscroll-behavior: contain; }
+#cab_modal .cab_foot:has(.cab_buttons) > small { display: block; opacity: 0.75; }
+#cab_modal .cab_foot .cab_buttons { margin: 8px 0 0; }
+#cab_modal .cab_foot .cab_buttons:first-child { margin-top: 0; }
+#cab_modal .cab_foot .cab_buttons .menu_button { font-size: 1.15em; }
 #cab_modal .cab_pick { max-height: 45vh; overflow-y: auto; margin: 6px 0 8px; }
 #cab_modal .cab_pick .checkbox_label { align-items: flex-start; gap: 8px; padding: 4px 0; }
 #cab_modal .cab_problem .text_pole { width: 100%; margin: 4px 0; }
