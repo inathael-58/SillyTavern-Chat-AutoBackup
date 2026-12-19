@@ -434,3 +434,34 @@ export const personaHash = (obj, imgHash) => PERSONA_HASH_V + hash(stableJson(le
 export const isImageDataUrl = v => typeof v === 'string' && v.startsWith('data:image/');
 /** The hash of a persona file's picture as it is in Dropbox. */
 export const remotePersonaHash = obj => personaHash(obj, isImageDataUrl(obj?.image) ? hash(obj.image) : null);
+
+// ---------------------------------------------------------------- sync decisions
+
+/** Identity of a pending sync decision (survives background sync cloning `{ ...waiting, t }`). */
+export function decisionMatches(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const ak = a.t?.key, bk = b.t?.key;
+    return !!ak && ak === bk && a.kind === b.kind && a.rev === b.rev;
+}
+
+/** Remove one resolved decision from a list, even when a background sync replaced the object reference. */
+export function removeDecision(decisions, target) {
+    return (decisions || []).filter(x => !decisionMatches(x, target));
+}
+
+/**
+ * Replace decisions for inspected keys (or all decisions when `checkedKeys` is null/undefined).
+ * Preserves untouched decisions when a background sync yields early for a user action.
+ */
+export function mergeSyncDecisions(prev, next, checkedKeys = null) {
+    const incoming = next || [];
+    if (!checkedKeys) return [...incoming];
+    const kept = (prev || []).filter(x => !checkedKeys.has(x?.t?.key));
+    const out = [...kept];
+    for (const item of incoming) {
+        if (!out.some(x => decisionMatches(x, item))) out.push(item);
+    }
+    return out;
+}
+

@@ -378,6 +378,7 @@ body.no-blur #cab_modal .cab_dialog { background: var(--cab-solid); }
     box-sizing: border-box;
     width: min(440px, 100%);
     max-width: 100%;
+    max-height: min(85vh, 100%);
     max-height: min(85dvh, 100%);
     min-height: 0;
     display: flex;

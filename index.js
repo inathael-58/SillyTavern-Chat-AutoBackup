@@ -18,6 +18,7 @@ import {
     META_VOLATILE, stableJson, metaSig, metaEq, metaKeySigs, chatState, mergeChatMeta, isAncestor,
     classifyChatSync, filterDeltaChatEntries,
     lean, cardDataHash, PERSONA_HASH_V, isPersonaHashV2, personaHashV1, personaHash, isImageDataUrl, remotePersonaHash,
+    removeDecision, mergeSyncDecisions,
 } from './lib.js';
 const MODULE = 'chat_autobackup';
 const DB_NAME = 'ST_ChatAutoBackup';
@@ -28,7 +29,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const CACHE = 'cache';      // persisted card/persona fingerprint hashes (avoids full re-reads on cold start)
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.16.1'; // keep in sync with manifest.json
+const VERSION = '2.16.2'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -2194,6 +2195,7 @@ const cloud = {
     token: '', tokenExp: 0, tokenPromise: null,
     running: false, again: null, lockHeld: false,
     yieldAt: 0, // when a sync last asked for Dropbox: the upload stops after the chat it is on
+    userYieldAt: 0, // when a user action (wait: true) asked for Dropbox: background auto-syncs yield too
     lastAt: new Map(),       // key -> ms of this session's last upload (per-chat pacing)
     backoffUntil: 0,
     lastOk: 0, pending: 0, withheld: [], error: '', progress: '',
@@ -2280,7 +2282,7 @@ function abortStaleRequests() {
  * forever. The body is read inside the same limit, so a reply that stalls half-way gives up too.
  * Errors from a request cut on returning to the app carry `stale: true`.
  */
-async function fetchTimeout(url, init = {}, ms = 60_000) {
+async function fetchTimeout(url, init = {}, ms = 60_000, service = 'Dropbox') {
     const ac = new AbortController();
     const live = { ac, crossed: document.visibilityState === 'hidden', stale: false };
     liveRequests.add(live);
@@ -2290,14 +2292,17 @@ async function fetchTimeout(url, init = {}, ms = 60_000) {
         const body = NULL_BODY_STATUS.includes(res.status) ? null : await res.arrayBuffer();
         return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
     } catch (e) {
-        if (live.stale) throw Object.assign(new Error('การเชื่อมต่อกับ Dropbox ค้างตอนสลับแอป — กำลังลองใหม่'), { stale: true });
-        if (ac.signal.aborted) throw new Error('Dropbox ไม่ตอบ (หมดเวลา) — จะลองใหม่รอบหน้า');
+        if (live.stale) throw Object.assign(new Error(`การเชื่อมต่อกับ ${service} ค้างตอนสลับแอป — กำลังลองใหม่`), { stale: true });
+        if (ac.signal.aborted) throw new Error(`${service} ไม่ตอบ (หมดเวลา) — จะลองใหม่รอบหน้า`);
         throw e;
     } finally {
         clearTimeout(timer);
         liveRequests.delete(live);
     }
 }
+
+/** Timed, background-safe fetch to the SillyTavern server so a slow/stalled VPS never locks sync forever. */
+const stFetch = (url, init = {}, ms = 60_000) => fetchTimeout(url, init, ms, 'เซิร์ฟเวอร์');
 
 async function dbxToken() {
     if (cloud.token && Date.now() < cloud.tokenExp - 60_000) return cloud.token;
@@ -2642,12 +2647,14 @@ async function cloudTick({ ignoreGap = false, force = false, forceKeys = null, f
         renderDbxStatus();
         updateIndicator();
         // Stopped for a waiting sync: that sync picks the rest up when it releases Dropbox.
-        if (cloud.again && !syncWaiting()) { const a = cloud.again; cloud.again = null; setTimeout(() => cloudTick(a), 1000); }
+        if (cloud.again && !syncWaiting() && !userWaiting()) { const a = cloud.again; cloud.again = null; setTimeout(() => cloudTick(a), 1000); }
     }
 }
 
 /** A sync asked for Dropbox lately (it retries every few seconds; a stale ask doesn't count). */
 const syncWaiting = () => Date.now() - cloud.yieldAt < 30_000;
+/** A user action (sync decision, manual sync, delete) is waiting for the Dropbox lock. */
+const userWaiting = () => Date.now() - cloud.userYieldAt < 60_000;
 
 /** After a snapshot is written: sync shortly (pacing still applies). */
 function cloudSoon() {
@@ -2977,7 +2984,7 @@ async function serverChat(t) {
     const [url, body] = t.type === 'group'
         ? ['/api/chats/group/get', { id: t.chatId, allow_not_found: true }]
         : ['/api/chats/get', { ch_name: t.ch.name, file_name: t.chatId, avatar_url: t.avatar, allow_not_found: true }];
-    const res = await fetch(url, { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(body) });
+    const res = await stFetch(url, { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(body) });
     if (!res.ok) throw new Error(`อ่านแชท "${t.label}" จากเซิร์ฟเวอร์ไม่สำเร็จ (${res.status})`);
     const data = await res.json();
     return Array.isArray(data) ? data : [];
@@ -3008,13 +3015,13 @@ async function writeServerChat(t, remote, local, chatMeta = remote.head?.chat_me
     const [url, body] = t.type === 'group'
         ? ['/api/chats/group/save', { id: t.chatId, chat, force: true }]
         : ['/api/chats/save', { ch_name: t.ch.name, file_name: t.chatId, chat, avatar_url: t.avatar, force: true }];
-    const res = await fetch(url, { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(body) });
+    const res = await stFetch(url, { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(body) }, 120_000);
     if (!res.ok) throw new Error(`บันทึกแชท "${t.label}" ลงเซิร์ฟเวอร์ไม่สำเร็จ (${res.status})`);
 
     // A group only lists the chats named in its own file.
     if (t.type === 'group' && Array.isArray(t.group.chats) && !t.group.chats.includes(t.chatId)) {
         t.group.chats.push(t.chatId);
-        const r = await fetch('/api/groups/edit', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(t.group) });
+        const r = await stFetch('/api/groups/edit', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(t.group) });
         if (!r.ok) throw new Error(`เพิ่มแชทเข้ากลุ่ม "${t.label}" ไม่สำเร็จ (${r.status})`);
     }
 }
@@ -3236,12 +3243,12 @@ async function syncDeleteLocal(item, { prefetched = null } = {}) {
     const [url, body] = t.type === 'group'
         ? ['/api/chats/group/delete', { id: t.chatId }]
         : ['/api/chats/delete', { chatfile: `${t.chatId}.jsonl`, avatar_url: t.avatar }];
-    const res = await fetch(url, { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(body) });
+    const res = await stFetch(url, { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(body) });
     if (!res.ok && chatState(await serverChat(t)).count) throw new Error(`ลบแชท "${t.chatId}" ไม่สำเร็จ (${res.status})`);
     if (t.type === 'group' && Array.isArray(t.group.chats) && t.group.chats.includes(t.chatId)) {
         t.group.chats = t.group.chats.filter(x => x !== t.chatId);
         if (t.group.chat_id === t.chatId && t.group.chats.length) t.group.chat_id = t.group.chats[t.group.chats.length - 1];
-        await fetch('/api/groups/edit', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(t.group) });
+        await stFetch('/api/groups/edit', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify(t.group) });
     }
     setSyncBase(t.key, { deleted: true, rev: item.rev });
     await markKeySent(t.key);
@@ -3409,7 +3416,7 @@ async function serverChatList() {
         const t = syncTargetOf(type, entity, String(file ?? '').replace(/\.jsonl$/i, ''));
         if (!t.missing && t.chatId) out.set(t.key, { t, count: Number(count) || 0 });
     };
-    const res = await fetch('/api/chats/recent', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({}), cache: 'no-cache' });
+    const res = await stFetch('/api/chats/recent', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({}), cache: 'no-cache' });
     if (res.ok) {
         for (const x of await res.json()) {
             if (x?.group) add('group', x.group, x.file_name, x.chat_items);
@@ -3418,7 +3425,7 @@ async function serverChatList() {
         return out;
     }
     await runPool(c.characters || [], 4, async ch => {
-        const r = await fetch('/api/characters/chats', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar_url: ch.avatar }) });
+        const r = await stFetch('/api/characters/chats', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar_url: ch.avatar }) });
         const list = r.ok ? await r.json() : [];
         if (Array.isArray(list)) for (const x of list) add('character', ch.avatar, x.file_name, x.chat_items);
     });
@@ -3612,10 +3619,14 @@ function syncSkip(item) {
 
 /** Run fn while no upload or other sync touches Dropbox. */
 async function withCloudLock(fn, { wait = true } = {}) {
-    if (cloud.running) cloud.yieldAt = Date.now(); // an upload stops after its current chat
+    if (cloud.running) {
+        cloud.yieldAt = Date.now(); // an upload stops after its current chat
+        if (wait) cloud.userYieldAt = Date.now(); // a background auto-sync yields too
+    }
     for (let i = 0; cloud.running && wait && i < 240; i++) await new Promise(r => setTimeout(r, 250));
     if (cloud.running) return { busy: true };
     cloud.yieldAt = 0;
+    if (wait) cloud.userYieldAt = 0;
     cloud.running = true;
     cloud.lockHeld = true; // a sync or a choice is writing into ST: its own saves aren't changes to send
     try { return await fn(); } finally {
@@ -3623,7 +3634,7 @@ async function withCloudLock(fn, { wait = true } = {}) {
         cloud.running = false;
         renderDbxStatus();
         updateIndicator();
-        if (cloud.again) { const a = cloud.again; cloud.again = null; setTimeout(() => cloudTick(a), 1000); }
+        if (cloud.again && !userWaiting()) { const a = cloud.again; cloud.again = null; setTimeout(() => cloudTick(a), 1000); }
     }
 }
 
@@ -3769,6 +3780,7 @@ async function syncPull({ auto = false, only = null, quiet = false, returnFiles 
     if (cloud.running && !auto) setBadge('pending', 'รอส่งขึ้น Dropbox ให้เสร็จก่อน…', { quiet });
     return await withCloudLock(async () => {
         const out = { applied: [], decisions: [], missing: new Map(), noCard: new Set(), orphans: [], errors: [], itemsApplied: [], itemsInvalid: [], itemsSent: 0, pushed: 0 };
+        const checkedKeys = new Set();
         sync.error = '';
         cloud.held.clear(); // what Dropbox holds may have changed: the next upload looks again
         if (!only) watch.localDirty = false;
@@ -3777,7 +3789,7 @@ async function syncPull({ auto = false, only = null, quiet = false, returnFiles 
             const files = await listChatFiles(only);
             if (returnFiles) out.files = files;
             const prune = only ? null : markerPrune(d);
-            if (!only) await syncItems(files, out, { auto, want: cardsWanted(files), prune });
+            if (!only) await syncItems(files, out, { auto, want: cardsWanted(files), prune, checkedKeys });
             const parsed = files.map(parseChatEntry);
             // Cards Dropbox holds: a chat skipped for want of its character either waits for its
             // card to arrive, or for the other device to send the card at all.
@@ -3800,7 +3812,12 @@ async function syncPull({ auto = false, only = null, quiet = false, returnFiles 
             // Newest first: the chat just made or continued on the other device is the one about to be opened.
             const modified = i => Date.parse(files[i].server_modified) || 0;
             todo.sort((a, b) => modified(b) - modified(a));
-            for (let n = 0; n < todo.length; n++) {
+            if (auto && (out.yielded || userWaiting())) {
+                out.yielded = true;
+                out.retry = true;
+            }
+            for (let n = 0; n < todo.length && !(auto && out.yielded); n++) {
+                if (auto && userWaiting()) { out.yielded = true; out.retry = true; break; }
                 const i = todo[n];
                 syncProgress(`กำลังตรวจแชท ${n + 1}/${todo.length}…`, `แชท ${n + 1}/${todo.length}`);
                 const { tomb, t } = parsed[i];
@@ -3814,11 +3831,12 @@ async function syncPull({ auto = false, only = null, quiet = false, returnFiles 
                 }
                 // Background runs don't download again what already waits for the user's choice.
                 const waiting = auto && sync.decisions.find(x => x.t.key === t.key && x.rev === files[i].rev);
-                if (waiting) { out.decisions.push({ ...waiting, t }); continue; }
+                if (waiting) { checkedKeys.add(t.key); out.decisions.push({ ...waiting, t }); continue; }
                 try {
                     const item = tomb
                         ? await syncClassifyDeleted(files[i], t, { keepData: true })
                         : await syncClassify(files[i], t, { keepData: true });
+                    checkedKeys.add(t.key);
                     if (!item) continue;
                     const prefetched = item._prefetched;
                     delete item._prefetched;
@@ -3840,7 +3858,7 @@ async function syncPull({ auto = false, only = null, quiet = false, returnFiles 
             }
             // Chat deletion markers older than MARKER_KEEP_DAYS: once this device followed them
             // (or the chat came back, which wins anyway) they only make every sync longer.
-            if (prune && !out.errors.length) {
+            if (prune && !out.errors.length && !out.yielded) {
                 const oldTombs = [];
                 for (let i = 0; i < files.length; i++) {
                     const p = parsed[i];
@@ -3871,13 +3889,11 @@ async function syncPull({ auto = false, only = null, quiet = false, returnFiles 
         } finally {
             sync.progress = '';
         }
-        // Replace earlier decisions for the chats looked at; keep the rest.
-        const looked = only ? new Set([`${only.type === 'group' ? 'g' : 'c'}:${only.type === 'group' ? only.groupId : only.avatar}:${only.chatId}`]) : null;
-        sync.decisions = [
-            ...sync.decisions.filter(x => looked ? !looked.has(x.t.key) : false),
-            ...out.decisions,
-        ];
-        if (!only) { sync.missing = [...out.missing.entries()]; sync.noCard = [...out.noCard]; sync.orphans = out.orphans; }
+        // Replace earlier decisions for the chats looked at; keep untouched decisions when yielded early.
+        const looked = only ? new Set([`${only.type === 'group' ? 'g' : 'c'}:${only.type === 'group' ? only.groupId : only.avatar}:${only.chatId}`])
+            : out.yielded ? checkedKeys : null;
+        sync.decisions = mergeSyncDecisions(sync.decisions, out.decisions, looked);
+        if (!only && !out.yielded) { sync.missing = [...out.missing.entries()]; sync.noCard = [...out.noCard]; sync.orphans = out.orphans; }
         sync.applied += out.applied.length;
         if (out.itemsInvalid.length) sync.invalid = [...new Set([...(sync.invalid || []), ...out.itemsInvalid])];
         if (out.itemsApplied.length || out.itemsSent) {
@@ -3889,8 +3905,8 @@ async function syncPull({ auto = false, only = null, quiet = false, returnFiles 
         badgeFinish(out.applied.length + out.itemsApplied.length);
         watch.settingsSig = settingsSig(); // regex/personas it wrote are not "saved here"
         watch.cardSig = cardListSig();      // nor are the cards it imported
-        // Items cut short (time limit): carry on at the next check, not only when something changes.
-        if (out.itemsMore) watch.localDirty = true;
+        // Items cut short (time limit or yielded for user action): carry on at the next check.
+        if (out.itemsMore || out.yielded) watch.localDirty = true;
         // Chats or items this run couldn't finish (an error, a chat generating, a request cut on
         // returning to the app). The change cursor has moved past them, so a quiet Dropbox would
         // otherwise leave them behind until something else changed there: look again later.
@@ -4202,7 +4218,7 @@ function checkCardEdit(avatar) {
 
 /** The card's content hash, read fresh from the server (same as localCardHash). */
 async function serverCardHash(avatar) {
-    const res = await fetch('/api/characters/get', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: avatar }) });
+    const res = await stFetch('/api/characters/get', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: avatar }) });
     if (!res.ok) throw new Error(String(res.status));
     const full = await res.json();
     return cardDataHash(JSON.parse(full?.json_data ?? JSON.stringify({ data: full?.data ?? {} })));
@@ -4213,7 +4229,7 @@ async function serverCardHash(avatar) {
  * (ST: 404; TauriTavern: 404 "Character not found"); anything else throws, so the sync looks again.
  */
 async function cardOnServer(avatar) {
-    const res = await fetch('/api/characters/get', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: avatar }) });
+    const res = await stFetch('/api/characters/get', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: avatar }) });
     if (res.ok) return true;
     if (res.status === 404 || res.status === 400) return false;
     throw new Error(`อ่านการ์ด ${avatar} ไม่สำเร็จ (${res.status})`);
@@ -4589,19 +4605,35 @@ function showSyncDecisions() {
             <div class="cab_foot" id="cab_sync_foot"></div>
         </div>`);
     let busy = false;
-    const act = (btn, fn) => async () => {
+    const act = (btn, { confirm = null, work, label = '' }) => async () => {
         if (busy) return;
-        busy = true;
-        wrap.querySelectorAll('.menu_button').forEach(b => b.classList.add('disabled'));
-        try { await withCloudLock(fn); } catch (e) { console.error(LOG, e); toast.err(String(e?.message ?? e), 'ซิงค์'); }
-        notifySynced('decision'); // a chat written or created here: lists elsewhere refresh
+        if (confirm) {
+            busy = true;
+            let ok = false;
+            try { ok = await confirm(); } catch (e) { console.error(LOG, e); toast.err(String(e?.message ?? e), 'ซิงค์'); }
+            if (!ok) { busy = false; return; }
+        } else {
+            busy = true;
+        }
+        wrap.querySelectorAll('[data-a], [data-bulk]').forEach(b => b.classList.add('disabled'));
+        if (cloud.running) btn.textContent = 'รอซิงค์รอบก่อน…';
+        let lockRes;
+        try {
+            lockRes = await withCloudLock(async () => {
+                if (label) btn.textContent = label;
+                return await work();
+            }, { wait: true });
+            if (lockRes?.busy) toast.warn('กำลังซิงค์กับ Dropbox อยู่ — รอสักครู่แล้วลองใหม่อีกครั้ง', 'ซิงค์');
+        } catch (e) { console.error(LOG, e); toast.err(String(e?.message ?? e), 'ซิงค์'); }
+        if (!lockRes?.busy) notifySynced('decision'); // a chat written or created here: lists elsewhere refresh
         busy = false;
         renderSyncStatus();
         if (document.getElementById('cab_modal') !== wrap) return;
         if (!sync.decisions.length) { wrap._cabClose(); toast.ok('เรียบร้อย', 'ซิงค์'); return; }
         render();
     };
-    const done = item => { sync.decisions = sync.decisions.filter(x => x !== item); };
+    const done = item => { sync.decisions = removeDecision(sync.decisions, item); };
+    const isDbxStop = e => /Dropbox (ขอให้รอ|ยกเลิกสิทธิ์)/.test(String(e?.message));
 
     function render() {
         const items = sync.decisions;
@@ -4676,105 +4708,179 @@ function showSyncDecisions() {
 
         wrap.querySelectorAll('[data-a]').forEach(btn => {
             const item = items[Number(btn.dataset.i)];
-            btn.addEventListener('click', act(btn, async () => {
-                const a = btn.dataset.a;
-                if (a === 'bdel') {
-                    await deleteItemEverywhere({ ...item.entry, key: item.t.key });
-                    forgetDeletedHere(item.t.key);
-                } else if (a === 'bget') {
-                    await resolveItem(item, 'remote');
-                    forgetDeletedHere(item.t.key);
-                } else if (a === 'idellocal' || a === 'ikeep') {
-                    const fresh = (await localItemsOf(item.item.type)).get(item.t.key);
-                    if (!fresh) throw new Error('ไม่มีในเครื่องนี้แล้ว');
-                    if (a === 'idellocal') {
-                        if (!(await confirmSheet(`ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`, { danger: true }))) return;
-                        await deleteItemLocally(fresh);
-                        setItemBaseWritten(item.t.key, { deleted: true, rev: item.rev, byUser: true });
-                    } else {
+            const a = btn.dataset.a;
+            const confirm = a === 'idellocal' ? () => confirmSheet(`ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`, { danger: true })
+                : a === 'iremote' ? () => confirmSheet(`ใช้ฉบับ Dropbox แทน "${item.t.label}" ในเครื่องนี้?`, { okLabel: 'ใช้ฉบับ Dropbox' })
+                : a === 'ilocal' ? () => confirmSheet(`ส่งฉบับในเครื่องของ "${item.t.label}" ทับใน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป`, { okLabel: 'ส่งทับ' })
+                : a === 'remote' && item.local.count ? () => confirmSheet(`เขียนฉบับ Dropbox (${item.remote.count} ข้อความ) ทับแชท "${item.t.chatId}" ในเครื่องนี้ (${item.local.count} ข้อความ)?\nฉบับในเครื่องจะเก็บไว้ในรายการ backup`, { okLabel: 'ใช้ฉบับ Dropbox' })
+                : a === 'local' ? () => confirmSheet(`ส่งฉบับในเครื่อง (${item.local.count} ข้อความ) ทับไฟล์บน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป (Dropbox เก็บเวอร์ชันเดิมไว้ประมาณ 30 วัน)`, { okLabel: 'ส่งทับ' })
+                : a === 'purge' ? () => confirmSheet(`ลบแชท "${item.t.chatId}" ออกจาก Dropbox?\nเครื่องอื่นจะลบตามตอนซิงค์ (ถ้าที่นั่นไม่ได้แก้แชทนี้ ถ้าแก้จะถามก่อน)`, { danger: true })
+                : a === 'dellocal' ? () => confirmSheet(`ลบแชท "${item.t.chatId}" (${item.local.count} ข้อความ) ในเครื่องนี้ด้วย?\nฉบับนี้จะเก็บไว้ในรายการ backup`, { danger: true })
+                : null;
+            const label = ['bdel', 'idellocal', 'purge', 'dellocal'].includes(a) ? 'กำลังลบ…'
+                : a === 'skip' ? '' : 'กำลังดำเนินการ…';
+            btn.addEventListener('click', act(btn, {
+                confirm,
+                label,
+                work: async () => {
+                    if (a === 'bdel') {
+                        await deleteItemEverywhere({ ...item.entry, key: item.t.key });
+                        forgetDeletedHere(item.t.key);
+                    } else if (a === 'bget') {
+                        await resolveItem(item, 'remote');
+                        forgetDeletedHere(item.t.key);
+                    } else if (a === 'idellocal') {
+                        const fresh = await localItemForDelete(item.item, item.t.key);
+                        if (fresh) {
+                            await deleteItemLocally(fresh);
+                            setItemBaseWritten(item.t.key, { deleted: true, rev: item.rev, byUser: true });
+                        } else {
+                            setItemBase(item.t.key, { deleted: true, rev: item.rev, byUser: true });
+                        }
+                    } else if (a === 'ikeep') {
+                        const fresh = (await localItemsOf(item.item.type)).get(item.t.key);
+                        if (!fresh) throw new Error('ไม่มีในเครื่องนี้แล้ว');
                         await keepDeletedItem(fresh);
+                    } else if (a === 'iremote') {
+                        await resolveItem(item, 'remote');
+                    } else if (a === 'ilocal') {
+                        await resolveItem(item, 'local');
+                    } else if (a === 'iboth') {
+                        const copy = await resolveItem(item, 'both');
+                        toast.ok(`บันทึกฉบับ Dropbox เป็น preset "${copy}" แล้ว`, 'ซิงค์');
+                    } else if (a === 'remote') {
+                        await syncUseRemote(item);
+                    } else if (a === 'local') {
+                        await syncUseLocal(item);
+                    } else if (a === 'both') {
+                        const copy = await syncKeepBoth(item);
+                        toast.ok(`บันทึกฉบับ Dropbox เป็นแชท "${copy.chatId}"`, 'ซิงค์');
+                    } else if (a === 'purge') {
+                        await syncDeleteEverywhere(item.t);
+                    } else if (a === 'dellocal') {
+                        await syncDeleteLocal(item);
+                    } else if (a === 'keep') {
+                        await syncKeepDeleted(item);
+                    } else {
+                        syncSkip(item);
                     }
-                } else if (a === 'iremote') {
-                    if (!(await confirmSheet(`ใช้ฉบับ Dropbox แทน "${item.t.label}" ในเครื่องนี้?`, { okLabel: 'ใช้ฉบับ Dropbox' }))) return;
-                    await resolveItem(item, 'remote');
-                } else if (a === 'ilocal') {
-                    if (!(await confirmSheet(`ส่งฉบับในเครื่องของ "${item.t.label}" ทับใน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป`, { okLabel: 'ส่งทับ' }))) return;
-                    await resolveItem(item, 'local');
-                } else if (a === 'iboth') {
-                    const copy = await resolveItem(item, 'both');
-                    toast.ok(`บันทึกฉบับ Dropbox เป็น preset "${copy}" แล้ว`, 'ซิงค์');
-                } else if (a === 'remote') {
-                    if (item.local.count && !(await confirmSheet(`เขียนฉบับ Dropbox (${item.remote.count} ข้อความ) ทับแชท "${item.t.chatId}" ในเครื่องนี้ (${item.local.count} ข้อความ)?\nฉบับในเครื่องจะเก็บไว้ในรายการ backup`, { okLabel: 'ใช้ฉบับ Dropbox' }))) return;
-                    await syncUseRemote(item);
-                } else if (a === 'local') {
-                    if (!(await confirmSheet(`ส่งฉบับในเครื่อง (${item.local.count} ข้อความ) ทับไฟล์บน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป (Dropbox เก็บเวอร์ชันเดิมไว้ประมาณ 30 วัน)`, { okLabel: 'ส่งทับ' }))) return;
-                    await syncUseLocal(item);
-                } else if (a === 'both') {
-                    const copy = await syncKeepBoth(item);
-                    toast.ok(`บันทึกฉบับ Dropbox เป็นแชท "${copy.chatId}"`, 'ซิงค์');
-                } else if (a === 'purge') {
-                    if (!(await confirmSheet(`ลบแชท "${item.t.chatId}" ออกจาก Dropbox?\nเครื่องอื่นจะลบตามตอนซิงค์ (ถ้าที่นั่นไม่ได้แก้แชทนี้ ถ้าแก้จะถามก่อน)`, { danger: true }))) return;
-                    await syncDeleteEverywhere(item.t);
-                } else if (a === 'dellocal') {
-                    if (!(await confirmSheet(`ลบแชท "${item.t.chatId}" (${item.local.count} ข้อความ) ในเครื่องนี้ด้วย?\nฉบับนี้จะเก็บไว้ในรายการ backup`, { danger: true }))) return;
-                    await syncDeleteLocal(item);
-                } else if (a === 'keep') {
-                    await syncKeepDeleted(item);
-                } else {
-                    syncSkip(item);
-                }
-                done(item);
+                    done(item);
+                },
             }));
         });
         wrap.querySelectorAll('[data-bulk]').forEach(btn => {
-            btn.addEventListener('click', act(btn, async () => {
-                if (btn.dataset.bulk === 'bdelall' || btn.dataset.bulk === 'bgetall') {
-                    const del = btn.dataset.bulk === 'bdelall';
-                    const list = sync.decisions.filter(x => x.kind === 'itemback');
-                    if (!del && !(await confirmSheet(`นำ ${list.length} รายการนี้กลับมาในเครื่องนี้?\n${list.map(x => x.t.label).join('\n')}`, { okLabel: 'นำกลับมา' }))) return;
-                    for (let i = 0; i < list.length; i++) {
-                        btn.textContent = `${del ? 'กำลังลบ' : 'กำลังนำกลับมา'} ${i + 1}/${list.length}…`;
-                        const x = list[i];
-                        if (del) await deleteItemEverywhere({ ...x.entry, key: x.t.key });
-                        else await resolveItem(x, 'remote');
-                        forgetDeletedHere(x.t.key);
-                        done(x);
-                    }
-                    return;
+            const bulkKind = btn.dataset.bulk;
+            let picked = [];
+            const confirm = async () => {
+                if (bulkKind === 'bdelall' || bulkKind === 'bgetall') {
+                    picked = sync.decisions.filter(x => x.kind === 'itemback');
+                    if (!picked.length) return false;
+                    if (bulkKind === 'bdelall') return true;
+                    return await confirmSheet(`นำ ${picked.length} รายการนี้กลับมาในเครื่องนี้?\n${picked.map(x => x.t.label).join('\n')}`, { okLabel: 'นำกลับมา' });
                 }
-                if (btn.dataset.bulk === 'ikeepall' || btn.dataset.bulk === 'idelall') {
-                    const del = btn.dataset.bulk === 'idelall';
-                    const list = sync.decisions.filter(x => x.kind === 'itemdel');
-                    if (del && !(await confirmSheet(`ลบ ${list.length} รายการนี้ในเครื่องนี้ด้วย?\n${list.map(x => x.t.label).join('\n')}`, { danger: true }))) return;
-                    for (let i = 0; i < list.length; i++) {
-                        btn.textContent = `${del ? 'กำลังลบ' : 'กำลังเก็บ'} ${i + 1}/${list.length}…`;
-                        const x = list[i];
-                        const fresh = (await localItemsOf(x.item.type)).get(x.t.key);
-                        if (fresh) {
-                            if (del) { await deleteItemLocally(fresh); setItemBaseWritten(x.t.key, { deleted: true, rev: x.rev, byUser: true }); } else await keepDeletedItem(fresh);
+                if (bulkKind === 'ikeepall' || bulkKind === 'idelall') {
+                    picked = sync.decisions.filter(x => x.kind === 'itemdel');
+                    if (!picked.length) return false;
+                    if (bulkKind === 'ikeepall') return true;
+                    return await confirmSheet(`ลบ ${picked.length} รายการนี้ในเครื่องนี้ด้วย?\n${picked.map(x => x.t.label).join('\n')}`, { danger: true });
+                }
+                if (bulkKind === 'purge') {
+                    picked = sync.decisions.filter(x => x.kind === 'new' || x.kind === 'gone');
+                    if (!picked.length) return false;
+                    return await confirmSheet(`ลบ ${picked.length} แชทที่ไม่มีในเครื่องนี้ ออกจาก Dropbox?\nเครื่องอื่นจะลบตามตอนซิงค์ (ถ้าที่นั่นไม่ได้แก้แชทนั้น ถ้าแก้จะถามก่อน)`, { danger: true });
+                }
+                picked = sync.decisions.filter(x => x.kind === 'new');
+                if (!picked.length) return false;
+                if (bulkKind === 'skip') return true;
+                return await confirmSheet(`สร้าง ${picked.length} แชทจาก Dropbox ในเครื่องนี้?`, { okLabel: 'สร้างแชท' });
+            };
+            btn.addEventListener('click', act(btn, {
+                confirm,
+                work: async () => {
+                    const errors = [];
+                    if (bulkKind === 'bdelall' || bulkKind === 'bgetall') {
+                        const del = bulkKind === 'bdelall';
+                        for (let i = 0; i < picked.length; i++) {
+                            btn.textContent = `${del ? 'กำลังลบ' : 'กำลังนำกลับมา'} ${i + 1}/${picked.length}…`;
+                            const x = picked[i];
+                            try {
+                                if (del) await deleteItemEverywhere({ ...x.entry, key: x.t.key });
+                                else await resolveItem(x, 'remote');
+                                forgetDeletedHere(x.t.key);
+                                done(x);
+                            } catch (e) {
+                                console.warn(LOG, bulkKind, x.t.key, e);
+                                errors.push(`${x.t.label}: ${e?.message ?? e}`);
+                                if (isDbxStop(e)) break;
+                            }
                         }
-                        done(x);
+                    } else if (bulkKind === 'ikeepall' || bulkKind === 'idelall') {
+                        const del = bulkKind === 'idelall';
+                        const localByType = new Map();
+                        let deletedCards = false, deletedPersonas = false;
+                        try {
+                            for (let i = 0; i < picked.length; i++) {
+                                btn.textContent = `${del ? 'กำลังลบ' : 'กำลังเก็บ'} ${i + 1}/${picked.length}…`;
+                                const x = picked[i];
+                                try {
+                                    if (del) {
+                                        const fresh = await localItemForDelete(x.item, x.t.key);
+                                        if (fresh) {
+                                            await deleteItemLocally(fresh, { refresh: false });
+                                            if (fresh.type === 'card') deletedCards = true;
+                                            if (fresh.type === 'persona') deletedPersonas = true;
+                                            setItemBaseWritten(x.t.key, { deleted: true, rev: x.rev, byUser: true });
+                                        } else {
+                                            setItemBase(x.t.key, { deleted: true, rev: x.rev, byUser: true });
+                                        }
+                                    } else {
+                                        const type = x.item.type;
+                                        if (!localByType.has(type)) localByType.set(type, await localItemsOf(type));
+                                        const fresh = localByType.get(type).get(x.t.key);
+                                        if (fresh) await keepDeletedItem(fresh);
+                                    }
+                                    done(x);
+                                } catch (e) {
+                                    console.warn(LOG, bulkKind, x.t.key, e);
+                                    errors.push(`${x.t.label}: ${e?.message ?? e}`);
+                                    if (!del && isDbxStop(e)) break;
+                                }
+                            }
+                        } finally {
+                            if (deletedCards) { try { await ctx().getCharacters?.(); } catch (e) { console.warn(LOG, e); } }
+                            if (deletedPersonas) { try { await (await stPersonas())?.getUserAvatars?.(true); } catch (e) { console.warn(LOG, e); } }
+                        }
+                    } else if (bulkKind === 'purge') {
+                        for (let i = 0; i < picked.length; i++) {
+                            btn.textContent = `กำลังลบ ${i + 1}/${picked.length}…`;
+                            const x = picked[i];
+                            try {
+                                await syncDeleteEverywhere(x.t);
+                                done(x);
+                            } catch (e) {
+                                console.warn(LOG, 'purge', x.t.key, e);
+                                errors.push(`${x.t.label} — ${x.t.chatId}: ${e?.message ?? e}`);
+                                if (isDbxStop(e)) break;
+                            }
+                        }
+                    } else if (bulkKind === 'skip') {
+                        picked.forEach(x => { syncSkip(x); done(x); });
+                    } else {
+                        for (let i = 0; i < picked.length; i++) {
+                            btn.textContent = `กำลังสร้าง ${i + 1}/${picked.length}…`;
+                            const x = picked[i];
+                            try {
+                                await syncUseRemote(x);
+                                done(x);
+                            } catch (e) {
+                                console.warn(LOG, 'create', x.t.key, e);
+                                errors.push(`${x.t.label} — ${x.t.chatId}: ${e?.message ?? e}`);
+                                if (isDbxStop(e)) break;
+                            }
+                        }
                     }
-                    return;
-                }
-                if (btn.dataset.bulk === 'purge') {
-                    const gone = sync.decisions.filter(x => x.kind === 'new' || x.kind === 'gone');
-                    if (!(await confirmSheet(`ลบ ${gone.length} แชทที่ไม่มีในเครื่องนี้ ออกจาก Dropbox?\nเครื่องอื่นจะลบตามตอนซิงค์ (ถ้าที่นั่นไม่ได้แก้แชทนั้น ถ้าแก้จะถามก่อน)`, { danger: true }))) return;
-                    for (let i = 0; i < gone.length; i++) {
-                        btn.textContent = `กำลังลบ ${i + 1}/${gone.length}…`;
-                        await syncDeleteEverywhere(gone[i].t);
-                        done(gone[i]);
-                    }
-                    return;
-                }
-                const list = sync.decisions.filter(x => x.kind === 'new');
-                if (btn.dataset.bulk === 'skip') { list.forEach(x => { syncSkip(x); done(x); }); return; }
-                if (!(await confirmSheet(`สร้าง ${list.length} แชทจาก Dropbox ในเครื่องนี้?`, { okLabel: 'สร้างแชท' }))) return;
-                for (let i = 0; i < list.length; i++) {
-                    btn.textContent = `กำลังสร้าง ${i + 1}/${list.length}…`;
-                    await syncUseRemote(list[i]);
-                    done(list[i]);
-                }
+                    if (errors.length) throw new Error(errors.slice(0, 3).join('\n'));
+                },
             }));
         });
     }
@@ -5008,7 +5114,7 @@ async function localCardHash(item) {
     if (known && fp && known.fp === fp) return known.hash;
     let json = ch.json_data;
     if (!json) {
-        const res = await fetch('/api/characters/get', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: item.avatar }) });
+        const res = await stFetch('/api/characters/get', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: item.avatar }) });
         if (!res.ok) throw new Error(`อ่านการ์ด ${item.avatar} ไม่สำเร็จ (${res.status})`);
         const full = await res.json();
         json = full?.json_data ?? JSON.stringify({ data: full?.data ?? {} });
@@ -5071,7 +5177,7 @@ async function readPersonaImage(id, { needData = false, fresh = false } = {}) {
     const hit = personaImgCache.get(id);
     if (!needData && !fresh && hit && hit.fp && hit.fp !== '||') {
         try {
-            const head = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
+            const head = await stFetch(url, { method: 'HEAD', cache: 'no-cache' });
             if (head.status === 404) { forgetPersonaImgCache(id); return { dataUrl: null, h: null }; }
             if (head.ok) {
                 const fp = ['etag', 'last-modified', 'content-length'].map(k => head.headers.get(k) ?? '').join('|');
@@ -5079,7 +5185,7 @@ async function readPersonaImage(id, { needData = false, fresh = false } = {}) {
             }
         } catch { /* HEAD unsupported or failed: fall through to GET */ }
     }
-    const res = await fetch(url, { cache: fresh ? 'reload' : 'no-cache' });
+    const res = await stFetch(url, { cache: fresh ? 'reload' : 'no-cache' });
     if (res.status === 404) { forgetPersonaImgCache(id); return { dataUrl: null, h: null }; }
     if (!res.ok) throw new Error(`อ่านรูป persona ไม่ได้ (${res.status})`);
     const fp = ['etag', 'last-modified', 'content-length'].map(k => res.headers.get(k) ?? '').join('|');
@@ -5116,7 +5222,7 @@ async function applyPersona(id, obj, local) {
         form.append('avatar', new File([blob], id, { type: blob.type || 'image/png' }));
         const headers = { ...c.getRequestHeaders() };
         delete headers['Content-Type'];
-        const res = await fetch('/api/avatars/upload', { method: 'POST', headers, body: form });
+        const res = await stFetch('/api/avatars/upload', { method: 'POST', headers, body: form }, 120_000);
         if (!res.ok) throw new Error(`ใส่รูป persona ${obj.name || id} ไม่สำเร็จ (${res.status})`);
         forgetPersonaImgCache(id);
         // Same file name as before: make the browser drop its old copy of the picture.
@@ -5203,7 +5309,7 @@ const cpHash = obj => {
 /** This server's API keys by kind: { api_key_openai: [{ id, label, value (masked), active }] }. */
 async function secretState() {
     try {
-        const res = await fetch('/api/secrets/read', { method: 'POST', headers: ctx().getRequestHeaders(), body: '{}' });
+        const res = await stFetch('/api/secrets/read', { method: 'POST', headers: ctx().getRequestHeaders(), body: '{}' });
         return res.ok ? await res.json() : null;
     } catch { return null; }
 }
@@ -5478,7 +5584,7 @@ function renderConnProfileList() {
 }
 
 async function applyQuickReply(name, obj) {
-    const res = await fetch('/api/quick-replies/save', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ ...obj, name }) });
+    const res = await stFetch('/api/quick-replies/save', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ ...obj, name }) });
     if (!res.ok) throw new Error(`บันทึก Quick Reply "${name}" ไม่สำเร็จ (${res.status})`);
     if (!qrReloadNeeded) {
         qrReloadNeeded = true;
@@ -5699,7 +5805,7 @@ async function deleteLorebookLocally(name) {
             const ok = await wi.deleteWorldInfo(name);
             if (!ok && (c.getWorldInfoNames?.() || []).includes(name)) throw new Error(`ลบ lorebook "${name}" ไม่สำเร็จ`);
         } else {
-            const res = await fetch('/api/worldinfo/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ name }) });
+            const res = await stFetch('/api/worldinfo/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ name }) });
             if (!res.ok) throw new Error(`ลบ lorebook "${name}" ไม่สำเร็จ (${res.status})`);
             try { await c.updateWorldInfoList?.(); } catch (e) { console.warn(LOG, e); }
         }
@@ -5715,7 +5821,7 @@ async function deletePresetLocally(apiId, name) {
     const key = `p:${apiId}:${name}`;
     selfDeletes.add(key);
     try {
-        const res = await fetch('/api/presets/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ apiId, name }) });
+        const res = await stFetch('/api/presets/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ apiId, name }) });
         if (!res.ok && res.status !== 404) throw new Error(`ลบ preset "${name}" ไม่สำเร็จ (${res.status})`); // 404: file already gone
         const pm = presetManager(apiId);
         const list = pm?.getPresetList?.(apiId);
@@ -5736,7 +5842,7 @@ async function deletePresetLocally(apiId, name) {
 }
 
 /** Delete a Quick Reply set, regex script, lorebook, preset, card or persona here because another device deleted it. */
-async function deleteItemLocally(item) {
+async function deleteItemLocally(item, { refresh = true } = {}) {
     if (item.type === 'wi') { await deleteLorebookLocally(item.name); return; }
     if (item.type === 'preset') {
         if (await inUseHere(item)) throw new Error('กำลังใช้ preset นี้อยู่ — เลือก preset อื่นก่อน');
@@ -5750,14 +5856,14 @@ async function deleteItemLocally(item) {
     }
     if (item.type === 'card') {
         // Chats stay on disk (each chat's own deletion syncs separately); re-importing the card brings them back.
-        const res = await fetch('/api/characters/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: item.avatar, delete_chats: false }) });
+        const res = await stFetch('/api/characters/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ avatar_url: item.avatar, delete_chats: false }) });
         if (!res.ok && res.status !== 400) throw new Error(`ลบการ์ด ${item.avatar} ไม่สำเร็จ (${res.status})`); // 400: already gone
         forgetCardCache(item.avatar);
-        try { await ctx().getCharacters?.(); } catch (e) { console.warn(LOG, e); }
+        if (refresh) { try { await ctx().getCharacters?.(); } catch (e) { console.warn(LOG, e); } }
     } else if (item.type === 'persona') {
         const c = ctx();
         const pu = c.powerUserSettings;
-        const res = await fetch('/api/avatars/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar: item.id }) });
+        const res = await stFetch('/api/avatars/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ avatar: item.id }) });
         if (!res.ok && res.status !== 404) throw new Error(`ลบ persona ${item.label} ไม่สำเร็จ (${res.status})`); // 404: picture already gone
         forgetPersonaImgCache(item.id);
         if (pu) {
@@ -5770,9 +5876,9 @@ async function deleteItemLocally(item) {
             c.saveMetadataDebounced?.();
         }
         c.saveSettingsDebounced();
-        try { await (await stPersonas())?.getUserAvatars?.(true); } catch (e) { console.warn(LOG, e); }
+        if (refresh) { try { await (await stPersonas())?.getUserAvatars?.(true); } catch (e) { console.warn(LOG, e); } }
     } else if (item.type === 'qr') {
-        const res = await fetch('/api/quick-replies/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ name: item.name }) });
+        const res = await stFetch('/api/quick-replies/delete', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ name: item.name }) });
         if (!res.ok) throw new Error(`ลบ Quick Reply "${item.name}" ไม่สำเร็จ (${res.status})`);
         if (!qrReloadNeeded) {
             qrReloadNeeded = true;
@@ -5850,6 +5956,19 @@ async function syncRegexOrder(entry, out) {
     const now = hash(regexIds().join('\n'));
     if (now === rh) setItemBase(key, { rev: entry.rev, hash: rh });
     else { setItemBase(key, { rev: entry.rev, hash: rh }); await send(entry.rev); } // this side has scripts Dropbox's list lacks
+}
+
+/** Lightweight check for deleting one local item without downloading every lorebook/QR/secret from the VPS. */
+async function localItemForDelete(item, key) {
+    if (!item) return null;
+    if (item.type === 'wi') return (ctx().getWorldInfoNames?.() || []).includes(item.name) ? item : null;
+    if (item.type === 'preset') return localPresets().get(key) ?? null;
+    if (item.type === 'card') return localCards().get(key) ?? null;
+    if (item.type === 'persona') return localPersonas().get(key) ?? null;
+    if (item.type === 'rx') return localRegex().get(key) ?? null;
+    if (item.type === 'cp') return (connProfiles() || []).some(p => p?.id === item.id) ? item : null;
+    if (item.type === 'qr') return ((await quickReplySets())?.setList || []).some(s => s?.name === item.name) ? item : null;
+    return null;
 }
 
 async function localItemsOf(type) {
@@ -5935,7 +6054,7 @@ async function uploadItem(item, h, rev) {
         blob = new Blob([JSON.stringify({ ...item.obj, image: img.dataUrl })], { type: 'application/octet-stream' });
     } else {
         path = cardPath(item.avatar);
-        const res = await fetch('/api/characters/export', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ format: 'png', avatar_url: item.avatar }) });
+        const res = await stFetch('/api/characters/export', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ format: 'png', avatar_url: item.avatar }) }, 120_000);
         if (!res.ok) throw new Error(`export การ์ดไม่สำเร็จ (${res.status})`);
         blob = await res.blob();
     }
@@ -5951,7 +6070,7 @@ async function uploadItem(item, h, rev) {
 
 /** Save a preset file and update ST's in-memory list; re-apply it when it is the one selected. */
 async function applyPreset(apiId, name, obj) {
-    const res = await fetch('/api/presets/save', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ preset: obj, name, apiId }) });
+    const res = await stFetch('/api/presets/save', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ preset: obj, name, apiId }) });
     if (!res.ok) throw new Error(`บันทึก preset "${name}" ไม่สำเร็จ (${res.status})`);
     name = (await res.json().catch(() => null))?.name ?? name;
     const pm = presetManager(apiId);
@@ -5983,12 +6102,12 @@ async function applyCard(avatar, blob, localCh) {
     form.append('preserved_name', avatar);
     const headers = { ...c.getRequestHeaders() };
     delete headers['Content-Type'];
-    const res = await fetch('/api/characters/import', { method: 'POST', headers, body: form });
+    const res = await stFetch('/api/characters/import', { method: 'POST', headers, body: form }, 120_000);
     const j = await res.json().catch(() => null);
     if (!res.ok || j?.error) throw new Error(`นำเข้าการ์ด ${avatar} ไม่สำเร็จ (${res.status})`);
     if (localCh && (localCh.chat || localCh.fav)) {
         const fav = !!(localCh.fav || localCh.data?.extensions?.fav);
-        await fetch('/api/characters/merge-attributes', {
+        await stFetch('/api/characters/merge-attributes', {
             method: 'POST', headers: c.getRequestHeaders(),
             body: JSON.stringify({ avatar, ...(localCh.chat ? { chat: localCh.chat } : {}), fav, data: { extensions: { fav } } }),
         }).catch(() => null);
@@ -6114,7 +6233,7 @@ async function refreshCardsAfter(applied) {
  * Sync presets and cards with Dropbox (run inside the Dropbox lock, before chats so that
  * new characters exist when their chats arrive). auto: stop after ~15 s, continue next round.
  */
-async function syncItems(entries, out, { auto = false, want = new Set(), prune = null } = {}) {
+async function syncItems(entries, out, { auto = false, want = new Set(), prune = null, checkedKeys = null } = {}) {
     restoreUnsavedBases();
     const d = dbxSettings();
     const doPresets = d.syncPresets !== false, doCards = d.syncCards !== false;
@@ -6236,7 +6355,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
             if (pItems.length > 1) {
                 const warmUntil = deadline - 4_000;
                 await runPool(pItems, 4, async L => {
-                    if (Date.now() >= warmUntil) return;
+                    if (Date.now() >= warmUntil || (auto && userWaiting())) return;
                     try { prefetchedPersonaImg.set(L.id, (await readPersonaImage(L.id)).h); } catch { /* main loop reports errors */ }
                 });
             }
@@ -6247,13 +6366,14 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
         const cardsApplied = [];
         let personasApplied = 0;
         let i = 0;
-        for (; i < keys.length && Date.now() < deadline; i++) {
+        for (; i < keys.length && Date.now() < deadline && !(auto && userWaiting()); i++) {
             const key = keys[i];
             const R = remote.get(key), T = tombs.get(key);
             let L = local.get(key);
             let B = itemBase(key);
             const label = (L || R || T).label;
             syncProgress(`กำลังตรวจ preset/การ์ด/lorebook/persona/QR/regex/profile ${i + 1}/${keys.length}…`, `preset/การ์ด/อื่น ๆ ${i + 1}/${keys.length}`);
+            let keyErr = false;
             try {
                 if (L && deleted.has(key)) {
                     // Deleted here, yet still listed. ST's list can stay behind a delete for minutes on a
@@ -6378,19 +6498,24 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     local: { count: 0 }, remote: { count: 0 },
                 });
             } catch (e) {
+                keyErr = true;
                 if (e?.stale) { out.retry = true; retryKinds.add(kindOfKey(key)); continue; } // cut on returning to the app: next round
                 console.warn(LOG, 'item sync', key, e);
                 out.errors.push(`${label}: ${e?.message ?? e}`);
                 if (/Dropbox (ขอให้รอ|ยกเลิกสิทธิ์)/.test(String(e?.message))) break;
+            } finally {
+                if (!keyErr) checkedKeys?.add(key);
             }
         }
-        if (need.has('cp')) {
+        const yielded = auto && userWaiting();
+        if (yielded) { out.yielded = true; out.retry = true; }
+        if (need.has('cp') && !yielded) {
             try { await dedupeConnProfiles(out); } catch (e) { out.errors.push(`Connection profile ซ้ำ: ${e?.message ?? e}`); }
         }
         if (personasApplied) await refreshPersonaList();
         const notListed = await refreshCardsAfter(cardsApplied);
         if (notListed.length) out.errors.push(`นำเข้าการ์ดแล้วแต่ไม่ขึ้นในรายการตัวละคร: ${notListed.map(x => x.replace(/^card:/, '')).join(', ')}`);
-        if (need.has('rx') && Date.now() < deadline) {
+        if (need.has('rx') && Date.now() < deadline && !yielded) {
             try { await syncRegexOrder(regexOrder, out); } catch (e) { out.errors.push(`ลำดับ regex: ${e?.message ?? e}`); }
         }
         // Flush settings.json right away when the sync updated personas, regex or connection profiles,
@@ -6398,12 +6523,13 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
         if (unsavedHere.size && typeof ctx().saveSettings === 'function') {
             try { await ctx().saveSettings(); } catch (e) { console.warn(LOG, 'saveSettings', e); }
         }
-        finished = i >= keys.length;
+        finished = i >= keys.length && !yielded;
         out.itemsMore = !finished;
         if (!finished) {
             remainingKinds = new Set();
             for (let j = i; j < keys.length; j++) remainingKinds.add(kindOfKey(keys[j]));
-            if (need.has('rx') && Date.now() >= deadline) remainingKinds.add('rx');
+            if (need.has('rx') && (Date.now() >= deadline || yielded)) remainingKinds.add('rx');
+            if (need.has('cp') && yielded) remainingKinds.add('cp');
             for (const k of need) if (!remainingKinds.has(k) && !retryKinds.has(k)) itemsSweepDone.add(k);
         }
         if (finished) {
