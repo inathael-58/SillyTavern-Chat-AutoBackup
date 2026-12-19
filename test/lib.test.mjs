@@ -8,6 +8,7 @@ import {
     stableJson, metaSig, metaEq, metaKeySigs, chatState, mergeChatMeta, isAncestor,
     classifyChatSync, filterDeltaChatEntries,
     lean, cardDataHash, isPersonaHashV2, personaHashV1, personaHash, remotePersonaHash,
+    decisionMatches, removeDecision, mergeSyncDecisions,
 } from '../lib.js';
 
 const msg = (mes, extra = {}) => ({ name: 'Alice', is_user: false, is_system: false, mes, ...extra });
@@ -203,3 +204,26 @@ test('cardDataHash ignores per-user fav without mutating input, and personaHash 
     assert.equal(isPersonaHashV2(v2NoImg), true);
     assert.notEqual(v2NoImg, v2Img);
 });
+
+test('removeDecision and mergeSyncDecisions handle cloned references and partial yielded syncs', () => {
+    const a = { kind: 'itemdel', t: { key: 'card:alice.png', label: 'Alice' }, rev: 'r1' };
+    const b = { kind: 'gone', t: { key: 'c:bob.png:chat1', label: 'Bob' }, rev: 'r2' };
+    const aClone = { kind: 'itemdel', t: { key: 'card:alice.png', label: 'Alice' }, rev: 'r1' };
+    const aNewRev = { kind: 'itemdel', t: { key: 'card:alice.png', label: 'Alice' }, rev: 'r9' };
+
+    assert.equal(decisionMatches(a, aClone), true);
+    assert.equal(decisionMatches(a, aNewRev), false);
+
+    // Removing with an older captured reference still drops the cloned entry after a background sync
+    assert.deepEqual(removeDecision([aClone, b], a), [b]);
+    // Different rev is preserved
+    assert.deepEqual(removeDecision([aNewRev, b], a), [aNewRev, b]);
+
+    // Yielded sync only checked Alice (resolved it), leaving Bob untouched
+    assert.deepEqual(mergeSyncDecisions([a, b], [], new Set(['card:alice.png'])), [b]);
+    // Yielded sync replaced Alice with a newer rev and kept Bob without duplicating
+    assert.deepEqual(mergeSyncDecisions([a, b], [aNewRev], new Set(['card:alice.png'])), [b, aNewRev]);
+    // Full sync (checkedKeys = null) replaces entire decision list
+    assert.deepEqual(mergeSyncDecisions([a, b], [aNewRev], null), [aNewRev]);
+});
+
