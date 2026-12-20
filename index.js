@@ -18,7 +18,7 @@ import {
     META_VOLATILE, stableJson, metaSig, metaEq, metaKeySigs, chatState, mergeChatMeta, isAncestor,
     classifyChatSync, filterDeltaChatEntries,
     lean, cardDataHash, PERSONA_HASH_V, isPersonaHashV2, personaHashV1, personaHash, isImageDataUrl, remotePersonaHash,
-    removeDecision, mergeSyncDecisions,
+    removeDecision, mergeSyncDecisions, isSuspiciousApiUrl, sanitizeIncomingConnProfile,
 } from './lib.js';
 const MODULE = 'chat_autobackup';
 const DB_NAME = 'ST_ChatAutoBackup';
@@ -29,7 +29,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const CACHE = 'cache';      // persisted card/persona fingerprint hashes (avoids full re-reads on cold start)
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.16.2'; // keep in sync with manifest.json
+const VERSION = '2.16.3'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -5321,6 +5321,9 @@ function secretOf(state, id) {
     return null;
 }
 
+// Track suspicious profile URLs already warned in this session (keyed by id + url) so background syncs don't spam toasts.
+const cpSuspiciousWarned = new Set();
+
 async function localConnProfiles() {
     const out = new Map();
     const list = connProfiles() || [];
@@ -5331,7 +5334,13 @@ async function localConnProfiles() {
         delete obj[CP_LOCAL_ONLY];
         const secret = p[CP_LOCAL_ONLY] && secretOf(state, p[CP_LOCAL_ONLY]);
         if (secret) obj[CP_SECRET] = secret;
-        out.set(`cp:${p.id}`, { key: `cp:${p.id}`, type: 'cp', id: p.id, obj, label: `Connection profile: ${p.name || p.id}` });
+        const urlCheck = isSuspiciousApiUrl(p['api-url']);
+        const entry = { key: `cp:${p.id}`, type: 'cp', id: p.id, obj, label: `Connection profile: ${p.name || p.id}` };
+        if (urlCheck.suspicious) {
+            entry.skipUpload = true;
+            entry.skipReason = urlCheck.reason;
+        }
+        out.set(`cp:${p.id}`, entry);
     }
     return out;
 }
@@ -5342,13 +5351,26 @@ function applyConnProfile(id, obj) {
     ext.connectionManager.profiles ??= [];
     const list = ext.connectionManager.profiles;
     const i = list.findIndex(x => x?.id === id);
-    const profile = { ...structuredClone(obj), id };
-    delete profile[CP_LOCAL_ONLY];
-    delete profile[CP_SECRET];
-    if (i >= 0 && list[i][CP_LOCAL_ONLY]) profile[CP_LOCAL_ONLY] = list[i][CP_LOCAL_ONLY];
+    const rawProfile = { ...structuredClone(obj), id };
+    delete rawProfile[CP_LOCAL_ONLY];
+    delete rawProfile[CP_SECRET];
+    if (i >= 0 && list[i][CP_LOCAL_ONLY]) rawProfile[CP_LOCAL_ONLY] = list[i][CP_LOCAL_ONLY];
+    const sanitized = sanitizeIncomingConnProfile(rawProfile, i >= 0 ? list[i] : null);
+    const profile = sanitized.profile;
+    if (sanitized.preservedLocalUrl) {
+        toast.warn(`คงค่า URL เดิมของ “${profile.name || id}” ไว้ เพราะข้อมูลจาก Dropbox มีช่อง URL ผิดปกติ`, 'ซิงค์');
+    }
     if (i >= 0) list[i] = profile; else list.push(profile);
     ctx().saveSettingsDebounced();
     renderConnProfileList();
+    try {
+        const detailProfile = structuredClone(profile);
+        delete detailProfile[CP_LOCAL_ONLY];
+        delete detailProfile[CP_SECRET];
+        document.dispatchEvent(new CustomEvent('chatautobackup:cp-synced', {
+            detail: { id, profile: detailProfile },
+        }));
+    } catch { /* ignore listener errors */ }
     // The other device used an API key with this profile and this one has none bound: ask for one.
     const want = obj?.[CP_SECRET];
     if (want?.key && !profile[CP_LOCAL_ONLY]) {
@@ -5893,6 +5915,11 @@ async function deleteItemLocally(item, { refresh = true } = {}) {
             if (cm.selectedProfile === item.id) cm.selectedProfile = null;
             ctx().saveSettingsDebounced();
             renderConnProfileList();
+            try {
+                document.dispatchEvent(new CustomEvent('chatautobackup:cp-deleted', {
+                    detail: { id: item.id },
+                }));
+            } catch { /* ignore listener errors */ }
         }
     } else {
         const ext = ctx().extensionSettings;
@@ -6365,6 +6392,13 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
             : itemHash(L));
         const cardsApplied = [];
         let personasApplied = 0;
+        const skippedSuspiciousCp = [];
+        const noteSkippedCp = item => {
+            if (!item) return;
+            const name = String(item.obj?.name || item.id || '');
+            const sig = `${item.id}:${String(item.obj?.['api-url'] ?? '')}`;
+            if (!skippedSuspiciousCp.some(x => x.sig === sig)) skippedSuspiciousCp.push({ sig, name });
+        };
         let i = 0;
         for (; i < keys.length && Date.now() < deadline && !(auto && userWaiting()); i++) {
             const key = keys[i];
@@ -6397,6 +6431,7 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     if (B?.deleted && B.rev === T.rev) {
                         // Deleted here at this marker. A card still listed may just be ST's list lagging behind.
                         if (L.type === 'card' && !(await cardOnServer(L.avatar))) continue;
+                        if (L.skipUpload) { noteSkippedCp(L); continue; }
                         await keepDeletedItem(L); out.itemsSent++; continue; // made again here since
                     }
                     // Cards and personas are never removed from this device without asking.
@@ -6415,7 +6450,8 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                 }
                 if (!R) {
                     if (!L) continue;
-                    // Not in Dropbox yet (or deleted there): send it.
+                    // Not in Dropbox yet (or deleted there): send it (unless URL looks like an API key).
+                    if (L.skipUpload) { noteSkippedCp(L); continue; }
                     await uploadItem(L, await hashFor(L), null);
                     out.itemsSent++;
                     continue;
@@ -6462,7 +6498,11 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                         continue;
                     }
                     const lh = await hashFor(L);
-                    if (lh !== B.hash) { await uploadItem(L, lh, R.rev); out.itemsSent++; }
+                    if (lh !== B.hash) {
+                        if (L.skipUpload) { noteSkippedCp(L); continue; }
+                        await uploadItem(L, lh, R.rev);
+                        out.itemsSent++;
+                    }
                     continue;
                 }
                 const waiting = sync.decisions.find(x => x.kind === 'item' && x.t.key === key && x.rev === R.rev);
@@ -6473,7 +6513,10 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     // Not retried until Dropbox has another revision; a valid copy here is sent over it.
                     setItemBase(key, { rev: R.rev, hash: 'invalid' });
                     out.itemsInvalid.push(label);
-                    if (L) { await uploadItem(L, await hashFor(L), R.rev); out.itemsSent++; }
+                    if (L) {
+                        if (L.skipUpload) noteSkippedCp(L);
+                        else { await uploadItem(L, await hashFor(L), R.rev); out.itemsSent++; }
+                    }
                     continue;
                 }
                 if (R.type === 'persona' && content.obj?.name) R.label = `Persona: ${content.obj.name}`;
@@ -6490,7 +6533,13 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                     out.itemsApplied.push(L?.label ?? R.label);
                     continue;
                 }
-                if (B && content.hash === B.hash) { await uploadItem(L, lh, R.rev); out.itemsSent++; continue; }
+                if (B && content.hash === B.hash) {
+                    if (L.skipUpload) { noteSkippedCp(L); continue; }
+                    await uploadItem(L, lh, R.rev);
+                    out.itemsSent++;
+                    continue;
+                }
+                if (L?.skipUpload) noteSkippedCp(L);
                 out.decisions.push({
                     kind: 'item', t: { key, label, chatId: '' }, rev: R.rev, entry: R, item: L,
                     diff: R.type === 'persona' ? personaDiff(L.obj, content.obj) : null,
@@ -6505,6 +6554,14 @@ async function syncItems(entries, out, { auto = false, want = new Set(), prune =
                 if (/Dropbox (ขอให้รอ|ยกเลิกสิทธิ์)/.test(String(e?.message))) break;
             } finally {
                 if (!keyErr) checkedKeys?.add(key);
+            }
+        }
+        if (skippedSuspiciousCp.length) {
+            const toWarn = auto ? skippedSuspiciousCp.filter(x => !cpSuspiciousWarned.has(x.sig)) : skippedSuspiciousCp;
+            for (const x of skippedSuspiciousCp) cpSuspiciousWarned.add(x.sig);
+            if (toWarn.length) {
+                const names = toWarn.map(x => x.name).join('”, “');
+                toast.warn(`ข้ามการอัปโหลด Connection profile “${names}” เพราะช่อง URL มีค่าคล้าย API key (กันคีย์หลุดขึ้น Dropbox)`, 'ซิงค์');
             }
         }
         const yielded = auto && userWaiting();
@@ -6578,6 +6635,9 @@ async function resolveItem(x, how) {
     if (how === 'local') {
         const item = (await localItemsOf(x.item.type)).get(key);
         if (!item) throw new Error('ไม่มีในเครื่องนี้แล้ว');
+        if (item.skipUpload) {
+            throw new Error(`ข้ามการอัปโหลด Connection profile “${item.obj?.name || item.id}” เพราะช่อง URL มีค่าคล้าย API key (กันคีย์หลุดขึ้น Dropbox)`);
+        }
         await uploadItem(item, await itemHash(item), x.rev);
         return;
     }
