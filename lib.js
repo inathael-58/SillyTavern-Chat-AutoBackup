@@ -465,3 +465,70 @@ export function mergeSyncDecisions(prev, next, checkedKeys = null) {
     return out;
 }
 
+// ---------------------------------------------------------------- connection profile URL guard
+
+const API_KEY_PREFIX_RE = /^(?:sk-|AIza|gsk_|xai-|hf_)/;
+const BEARER_PREFIX_RE = /^bearer\s+/i;
+const BARE_TOKEN_RE = /^[A-Za-z0-9_-]{24,}$/;
+
+function looksLikeKeyValue(v) {
+    const s = String(v ?? '').trim();
+    if (!s) return false;
+    return API_KEY_PREFIX_RE.test(s) || BEARER_PREFIX_RE.test(s) || BARE_TOKEN_RE.test(s);
+}
+
+/**
+ * Inspect a Connection Profile `api-url` value to catch API keys accidentally
+ * pasted or AutoFilled into the URL field before they can sync to Dropbox.
+ */
+export function isSuspiciousApiUrl(raw) {
+    if (raw == null) return { suspicious: false, reason: 'empty' };
+    const s = String(raw).trim();
+    if (!s) return { suspicious: false, reason: 'empty' };
+    if (BEARER_PREFIX_RE.test(s) || API_KEY_PREFIX_RE.test(s)) {
+        return { suspicious: true, reason: 'looks_like_api_key' };
+    }
+    if (/\s/.test(s)) return { suspicious: true, reason: 'contains_whitespace' };
+    if (!s.includes('://') && BARE_TOKEN_RE.test(s)) {
+        return { suspicious: true, reason: 'looks_like_api_key' };
+    }
+    if (!/^https?:\/\//i.test(s)) return { suspicious: true, reason: 'missing_scheme' };
+    let url;
+    try { url = new URL(s); } catch { return { suspicious: true, reason: 'invalid_url' }; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return { suspicious: true, reason: 'invalid_url' };
+    }
+    const host = url.hostname.toLowerCase();
+    const isIpv6 = /^\[[0-9a-f:]+\]$/.test(host);
+    if (!host || (host !== 'localhost' && !isIpv6 && (!host.includes('.') || host === '.'))) {
+        return { suspicious: true, reason: 'invalid_host' };
+    }
+    for (const part of [url.username, url.password]) {
+        if (!part) continue;
+        let decoded = part;
+        try { decoded = decodeURIComponent(part); } catch { /* keep raw */ }
+        if (looksLikeKeyValue(part) || looksLikeKeyValue(decoded)) {
+            return { suspicious: true, reason: 'embedded_key' };
+        }
+    }
+    return { suspicious: false, reason: 'ok' };
+}
+
+/**
+ * Sanitize an incoming connection profile from Dropbox: if its `api-url` looks
+ * suspicious and this device already has a clean local `api-url`, preserve the local URL.
+ */
+export function sanitizeIncomingConnProfile(incomingObj, existingLocalObj = null) {
+    const profile = structuredClone(incomingObj);
+    const check = isSuspiciousApiUrl(profile?.['api-url']);
+    if (check.suspicious && existingLocalObj && existingLocalObj['api-url']) {
+        const localCheck = isSuspiciousApiUrl(existingLocalObj['api-url']);
+        if (!localCheck.suspicious && localCheck.reason !== 'empty') {
+            profile['api-url'] = existingLocalObj['api-url'];
+            return { profile, preservedLocalUrl: true, reason: check.reason };
+        }
+    }
+    return { profile, preservedLocalUrl: false, reason: check.reason };
+}
+
+

@@ -9,6 +9,7 @@ import {
     classifyChatSync, filterDeltaChatEntries,
     lean, cardDataHash, isPersonaHashV2, personaHashV1, personaHash, remotePersonaHash,
     decisionMatches, removeDecision, mergeSyncDecisions,
+    isSuspiciousApiUrl, sanitizeIncomingConnProfile,
 } from '../lib.js';
 
 const msg = (mes, extra = {}) => ({ name: 'Alice', is_user: false, is_system: false, mes, ...extra });
@@ -226,4 +227,83 @@ test('removeDecision and mergeSyncDecisions handle cloned references and partial
     // Full sync (checkedKeys = null) replaces entire decision list
     assert.deepEqual(mergeSyncDecisions([a, b], [aNewRev], null), [aNewRev]);
 });
+
+test('isSuspiciousApiUrl accepts empty and valid URLs and rejects API keys or malformed URLs', () => {
+    // Empty / whitespace-only (native providers leave api-url blank)
+    assert.deepEqual(isSuspiciousApiUrl(null), { suspicious: false, reason: 'empty' });
+    assert.deepEqual(isSuspiciousApiUrl(undefined), { suspicious: false, reason: 'empty' });
+    assert.deepEqual(isSuspiciousApiUrl(''), { suspicious: false, reason: 'empty' });
+    assert.deepEqual(isSuspiciousApiUrl('   \t\n '), { suspicious: false, reason: 'empty' });
+
+    // Valid URLs including localhost, IPv4, IPv6, ports
+    for (const url of [
+        'https://api.openai.com/v1',
+        'http://localhost:5000/v1',
+        'http://127.0.0.1:8080/v1/chat/completions',
+        'http://[::1]:11434/v1',
+        'https://proxy.example.co.th:8443/api',
+        '  https://openrouter.ai/api/v1  ',
+    ]) {
+        assert.deepEqual(isSuspiciousApiUrl(url), { suspicious: false, reason: 'ok' }, `expected valid: ${url}`);
+    }
+
+    // Known API key prefixes
+    for (const key of [
+        'sk-proj-abc12345678901234567890',
+        'AIzaSyD-1234567890abcdef123456',
+        'gsk_abcdef1234567890abcdef12',
+        'xai-1234567890abcdef12345678',
+        'hf_abcdefghijklmnopqrstuvwxyz',
+        'Bearer sk-1234567890abcdef',
+        'bearer my-secret-token-value',
+    ]) {
+        assert.deepEqual(isSuspiciousApiUrl(key), { suspicious: true, reason: 'looks_like_api_key' }, `expected api key: ${key}`);
+    }
+
+    // Bare 24+ char token without scheme
+    assert.deepEqual(isSuspiciousApiUrl('a1b2c3d4e5f6g7h8i9j0k1l2m3n4'), { suspicious: true, reason: 'looks_like_api_key' });
+
+    // Whitespace + key / internal whitespace
+    assert.deepEqual(isSuspiciousApiUrl('https://api.example.com/v1 sk-12345'), { suspicious: true, reason: 'contains_whitespace' });
+    assert.deepEqual(isSuspiciousApiUrl('https://api.example.com/v1\nmore'), { suspicious: true, reason: 'contains_whitespace' });
+
+    // Missing scheme
+    assert.deepEqual(isSuspiciousApiUrl('api.example.com/v1'), { suspicious: true, reason: 'missing_scheme' });
+    assert.deepEqual(isSuspiciousApiUrl('ftp://example.com/v1'), { suspicious: true, reason: 'missing_scheme' });
+
+    // Invalid URL / invalid host
+    assert.deepEqual(isSuspiciousApiUrl('https://'), { suspicious: true, reason: 'invalid_url' });
+    assert.deepEqual(isSuspiciousApiUrl('https://justahostname/v1'), { suspicious: true, reason: 'invalid_host' });
+
+    // Embedded key in userinfo
+    assert.deepEqual(isSuspiciousApiUrl('https://sk-1234567890@api.example.com/v1'), { suspicious: true, reason: 'embedded_key' });
+    assert.deepEqual(isSuspiciousApiUrl('https://user:AIzaSy1234567890@api.example.com/v1'), { suspicious: true, reason: 'embedded_key' });
+    assert.deepEqual(isSuspiciousApiUrl('https://user:a1b2c3d4e5f6g7h8i9j0k1l2m3n4@api.example.com/v1'), { suspicious: true, reason: 'embedded_key' });
+});
+
+test('sanitizeIncomingConnProfile preserves clean local URL when incoming is poisoned and passes through clean URLs', () => {
+    const local = { id: 'p1', name: 'Custom', 'api-url': 'https://proxy.example.com/v1', model: 'gpt-4' };
+    const poisoned = { id: 'p1', name: 'Custom', 'api-url': 'sk-proj-secret1234567890123456', model: 'gpt-4o' };
+    const res1 = sanitizeIncomingConnProfile(poisoned, local);
+    assert.equal(res1.preservedLocalUrl, true);
+    assert.equal(res1.reason, 'looks_like_api_key');
+    assert.equal(res1.profile['api-url'], 'https://proxy.example.com/v1');
+    assert.equal(res1.profile.model, 'gpt-4o');
+    // Does not mutate incoming object
+    assert.equal(poisoned['api-url'], 'sk-proj-secret1234567890123456');
+
+    // Clean incoming URL passes through
+    const cleanIncoming = { id: 'p1', name: 'Custom', 'api-url': 'https://new-proxy.example.com/v1', model: 'gpt-4o' };
+    const res2 = sanitizeIncomingConnProfile(cleanIncoming, local);
+    assert.equal(res2.preservedLocalUrl, false);
+    assert.equal(res2.reason, 'ok');
+    assert.equal(res2.profile['api-url'], 'https://new-proxy.example.com/v1');
+
+    // Poisoned incoming with no clean local URL does not invent one
+    const res3 = sanitizeIncomingConnProfile(poisoned, null);
+    assert.equal(res3.preservedLocalUrl, false);
+    assert.equal(res3.reason, 'looks_like_api_key');
+    assert.equal(res3.profile['api-url'], poisoned['api-url']);
+});
+
 

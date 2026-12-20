@@ -1,6 +1,6 @@
 # Chat Auto Backup — handoff for coding agents
 
-Repo `inathael-58/SillyTavern-Chat-AutoBackup` (public) · SillyTavern extension · version **2.16.0** · default branch `main` · handoff written 2026-12-09.
+Repo `inathael-58/SillyTavern-Chat-AutoBackup` (public) · SillyTavern extension · version **2.16.3** · default branch `main` · handoff written 2026-12-09.
 
 The README is the user guide (Thai). This file is for whoever changes the code.
 
@@ -14,7 +14,7 @@ IndexedDB (snapshots and item fingerprint cache). localStorage `cab_cloud_state`
 
 ## Talks to
 
-`globalThis.ChatAutoBackup`. Dispatches `chatautobackup:synced` (Reverie listens and drops chats a sync deleted). Bulk Manager notifies it.
+`globalThis.ChatAutoBackup`. Dispatches `chatautobackup:synced` (Reverie listens and drops chats a sync deleted), `chatautobackup:cp-synced`, and `chatautobackup:cp-deleted` (PresetFormatting listens to keep Connection Profile snapshots in sync). Bulk Manager notifies it.
 
 ## Files
 
@@ -22,7 +22,7 @@ IndexedDB (snapshots and item fingerprint cache). localStorage `cab_cloud_state`
 - `diagnostics.js` (161 lines) — Shared file (same in every repo). Copy whole; never edit here only.
 - `float-colors.js` (93 lines) — Shared file (same in every repo). Copy whole; never edit here only.
 - `index.js` — Chat Auto Backup — SillyTavern UI extension: IndexedDB backup, Dropbox two-way sync, floating status button, in-app modals and confirm sheets.
-- `lib.js` — Pure logic (no DOM, no SillyTavern imports): hashing, message signatures/diffing, Dropbox path encoding, chat state & 3-way metadata merge, `classifyChatSync`, `filterDeltaChatEntries`, card/persona hashing.
+- `lib.js` — Pure logic (no DOM, no SillyTavern imports): hashing, message signatures/diffing, Dropbox path encoding, chat state & 3-way metadata merge, `classifyChatSync`, `filterDeltaChatEntries`, card/persona hashing, connection profile URL guard (`isSuspiciousApiUrl`, `sanitizeIncomingConnProfile`).
 - `manifest.json` (12 lines) — ST extension manifest.
 - `package.json` — `npm test` runs `node --test test/*.test.mjs`.
 - `style.css` — Chat Auto Backup — uses SillyTavern theme variables and `theme-palette.js` so it follows any theme.
@@ -45,6 +45,8 @@ IndexedDB (snapshots and item fingerprint cache). localStorage `cab_cloud_state`
 
 ## Latest changes (newest first)
 
+- 2026-12-20 Guard connection profile URLs from leaking API keys and emit cp sync events (2.16.3)
+- 2026-12-15 Fix sync deletion stalls and lock contention on slow VPS servers (2.16.2)
 - 2026-12-15 Replace window.confirm with in-app confirmSheet and extract pure sync logic into lib.js with unit tests (2.16.0)
 - 2026-12-15 Add delta chat sync, 1-RTT uploads, batch pruning, and persisted item caches (2.15.0)
 - 2026-12-15 Speed up sync and capture, and harden TauriTavern cold-swipe uploads (2.14.0)
