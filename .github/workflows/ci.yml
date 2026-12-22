@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Syntax check JS files
+        run: |
+          for file in index.js lib.js diagnostics.js float-colors.js theme-palette.js; do
+            node --check "$file"
+          done
+
+      - name: Verify JSON and version consistency
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+
+          const manifest = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const indexSource = fs.readFileSync('index.js', 'utf8');
+          const match = indexSource.match(/^const\s+VERSION\s*=\s*['"]([^'"]+)['"]/m);
+
+          assert.ok(typeof manifest.version === 'string' && manifest.version.length > 0, 'manifest.json is missing a valid version');
+          assert.ok(typeof pkg.version === 'string' && pkg.version.length > 0, 'package.json is missing a valid version');
+          assert.ok(match, 'Could not find const VERSION in index.js');
+
+          const indexVersion = match[1];
+          assert.strictEqual(
+            manifest.version,
+            pkg.version,
+            `manifest.json (${manifest.version}) !== package.json (${pkg.version})`,
+          );
+          assert.strictEqual(
+            manifest.version,
+            indexVersion,
+            `manifest.json (${manifest.version}) !== index.js (${indexVersion})`,
+          );
+          console.log(`Version verified: ${indexVersion}`);
+          EOF
