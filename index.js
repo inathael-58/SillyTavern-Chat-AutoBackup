@@ -4656,11 +4656,15 @@ function showSyncDecisions() {
             const k = SYNC_KIND[x.kind] ?? SYNC_KIND.conflict;
             if (x.kind === 'itemdel') {
                 const presetInUse = isPresetInUse(x.item);
+                const solePreset = presetInUse && !fallbackPresetFor(x.item.apiId, x.item.name);
+                const inUseNote = solePreset
+                    ? 'กำลังเลือกใช้อยู่ในเครื่องนี้ (เป็น preset เดียวที่เหลืออยู่ — สร้าง preset อื่นก่อนจึงจะลบได้)'
+                    : 'กำลังเลือกใช้อยู่ในเครื่องนี้';
                 return `
             <section class="cab_problem">
                 <h4>${escapeHtml(x.t.label)}</h4>
                 <p><b>${escapeHtml(k.title)}</b> · ${escapeHtml(k.why)}</p>
-                ${presetInUse ? `<p class="cab_inuse">กำลังเลือกใช้อยู่ในเครื่องนี้</p>` : ''}
+                ${presetInUse ? `<p class="cab_inuse">${inUseNote}</p>` : ''}
                 <div class="cab_buttons">
                     <div class="menu_button cab_primary" data-i="${i}" data-a="idellocal">ลบในเครื่องนี้ด้วย</div>
                     <div class="menu_button" data-i="${i}" data-a="ikeep">เก็บไว้ (ส่งกลับขึ้น Dropbox)</div>
@@ -4730,7 +4734,8 @@ function showSyncDecisions() {
                 let msg = `ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`;
                 if (item.item?.type === 'preset' && await inUseHere(item.item)) {
                     const fb = fallbackPresetFor(item.item.apiId, item.item.name);
-                    if (fb) msg += `\n\npreset นี้กำลังเลือกใช้อยู่ในเครื่องนี้ — ระบบจะสลับไปใช้ "${fb.name}" ก่อนแล้วจึงลบ`;
+                    if (!fb) throw solePresetErr(item.item.name);
+                    msg += `\n\npreset นี้กำลังเลือกใช้อยู่ในเครื่องนี้ — ระบบจะสลับไปใช้ "${fb.name}" ก่อนแล้วจึงลบ`;
                 }
                 return await confirmSheet(msg, { danger: true });
             }
@@ -5807,6 +5812,10 @@ async function stPersonas() {
     return personasModule;
 }
 
+function solePresetErr(name) {
+    return new Error(`ไม่สามารถลบ "${name}" ได้ เพราะเป็น preset เดียวที่เหลืออยู่ — สร้างหรือเลือก preset อื่นก่อน`);
+}
+
 function isPresetInUse(item) {
     if (item?.type !== 'preset') return false;
     try { return presetManager(item.apiId)?.getSelectedPresetName?.() === item.name; } catch { return false; }
@@ -5817,7 +5826,17 @@ function fallbackPresetFor(apiId, excludeName) {
     let list;
     try { list = pm?.getPresetList?.(apiId); } catch { return null; }
     if (!list?.preset_names) return null;
-    return pickFallbackPreset(list.preset_names, excludeName);
+    const validNames = new Set();
+    for (const item of localPresets().values()) {
+        if (item.apiId === apiId) validNames.add(item.name);
+    }
+    const avoidNames = new Set();
+    for (const d of sync.decisions) {
+        if (d?.kind === 'itemdel' && d.item?.type === 'preset' && d.item.apiId === apiId && d.item.name) {
+            avoidNames.add(d.item.name);
+        }
+    }
+    return pickFallbackPreset(list.preset_names, excludeName, { validNames, avoidNames });
 }
 
 /**
@@ -5896,11 +5915,12 @@ async function deletePresetLocally(apiId, name) {
                     preset_names.splice(entry.value, 1);
                     if (Array.isArray(presets)) {
                         if (pm.isAdvancedFormatting?.()) {
+                            const hasNamed = presets.some(p => p && typeof p === 'object' && 'name' in p);
                             const pIdx = presets[entry.value]?.name === name
                                 ? entry.value
                                 : presets.findIndex(p => p && typeof p === 'object' && p.name === name);
                             if (pIdx >= 0) presets.splice(pIdx, 1);
-                            else if (entry.value < presets.length) presets.splice(entry.value, 1);
+                            else if (!hasNamed && entry.value < presets.length) presets.splice(entry.value, 1);
                         } else if (entry.value < presets.length) {
                             presets.splice(entry.value, 1);
                         }
@@ -5934,13 +5954,14 @@ async function deleteItemLocally(item, { refresh = true, switchIfInUse = false }
             if (!switchIfInUse) throw new Error('กำลังใช้ preset นี้อยู่ — เลือก preset อื่นก่อน');
             const pm = presetManager(item.apiId);
             const fallback = fallbackPresetFor(item.apiId, item.name);
-            if (!fallback) {
-                throw new Error(`ไม่สามารถลบ "${item.name}" ได้ เพราะเป็น preset เดียวที่เหลืออยู่ — สร้างหรือเลือก preset อื่นก่อน`);
-            }
+            if (!fallback) throw solePresetErr(item.name);
             if (typeof pm?.selectPreset !== 'function') {
                 throw new Error(`ไม่สามารถสลับออกจาก preset "${item.name}" ได้ — เลือก preset อื่นก่อน`);
             }
-            await pm.selectPreset(fallback.keyed ? fallback.name : String(fallback.value));
+            let selectVal;
+            try { selectVal = pm.findPreset?.(fallback.name); } catch { /* ignore */ }
+            const hasValidFound = selectVal !== undefined && selectVal !== null && selectVal !== false && selectVal !== -1 && String(selectVal) !== '';
+            await pm.selectPreset(hasValidFound ? selectVal : String(fallback.selectValue));
             if (await inUseHere(item)) {
                 throw new Error(`สลับไปใช้ preset "${fallback.name}" ไม่สำเร็จ — เลือก preset อื่นก่อนแล้วลองใหม่`);
             }

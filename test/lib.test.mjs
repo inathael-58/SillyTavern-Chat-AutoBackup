@@ -350,6 +350,43 @@ test('findPresetEntry and pickFallbackPreset handle keyed arrays, non-keyed nume
     assert.deepEqual(presetOptionValues('Stale', null, 0), ['Stale', '0']);
     assert.deepEqual(presetOptionValues('Stale', null, -1), ['Stale']);
     assert.deepEqual(presetOptionValues('Stale', null, undefined), ['Stale']);
+
+    // Filtering: skip malformed presets not in validNames, prefer non-avoidNames, fall back to valid avoided preset
+    const mixedKeyed = ['Active', 'Malformed', 'QueuedDel', 'Healthy'];
+    assert.deepEqual(
+        pickFallbackPreset(mixedKeyed, 'Active', { validNames: new Set(['Active', 'QueuedDel', 'Healthy']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: true, name: 'Healthy', value: 3, selectValue: 'Healthy' },
+    );
+    assert.deepEqual(
+        pickFallbackPreset(['Active', 'Malformed', 'QueuedDel'], 'Active', { validNames: new Set(['Active', 'QueuedDel']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: true, name: 'QueuedDel', value: 2, selectValue: 'QueuedDel' },
+    );
+    assert.equal(
+        pickFallbackPreset(['Active', 'Malformed'], 'Active', { validNames: new Set(['Active']) }),
+        null,
+    );
+    assert.equal(
+        pickFallbackPreset(['Active', 'Other'], 'Active', { validNames: new Set() }),
+        null,
+    );
+
+    const mixedMap = { Active: 0, Malformed: 1, QueuedDel: 2, Healthy: 3 };
+    assert.deepEqual(
+        pickFallbackPreset(mixedMap, 'Active', { validNames: new Set(['Active', 'QueuedDel', 'Healthy']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: false, name: 'Healthy', value: 3, selectValue: '3' },
+    );
+    assert.deepEqual(
+        pickFallbackPreset({ Healthy: 0, Active: 1, QueuedDel: 2 }, 'Active', { validNames: new Set(['Healthy', 'Active', 'QueuedDel']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: false, name: 'Healthy', value: 0, selectValue: '0' },
+    );
+    assert.deepEqual(
+        pickFallbackPreset({ Active: 0, Malformed: 1, QueuedDel: 'Q.json' }, 'Active', { validNames: new Set(['Active', 'QueuedDel']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: false, name: 'QueuedDel', value: 'Q.json', selectValue: 'Q.json' },
+    );
+    assert.equal(
+        pickFallbackPreset({ Active: 0, Malformed: 1 }, 'Active', { validNames: new Set(['Active']) }),
+        null,
+    );
 });
 
 

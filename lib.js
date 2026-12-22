@@ -553,24 +553,40 @@ export function findPresetEntry(presetNames, name) {
 
 /**
  * Pick another available preset in `preset_names` to switch to before deleting `excludeName`.
+ * Optionally restrict candidates to `validNames` (e.g. valid presets in `localPresets()`) and
+ * prefer names not in `avoidNames` (e.g. presets queued in `itemdel`), falling back to an
+ * avoided-but-valid preset only if no other valid preset exists.
  * Returns `null` when no other valid preset exists (e.g. sole preset in that API).
  */
-export function pickFallbackPreset(presetNames, excludeName) {
+export function pickFallbackPreset(presetNames, excludeName, { validNames = null, avoidNames = null } = {}) {
     if (!presetNames || typeof presetNames !== 'object') return null;
+    const valid = validNames == null ? null : (validNames instanceof Set ? validNames : new Set(validNames));
+    const avoid = avoidNames == null ? null : (avoidNames instanceof Set ? avoidNames : new Set(avoidNames));
+    let deferred = null;
+    const consider = entry => {
+        if (valid && !valid.has(entry.name)) return null;
+        if (avoid && avoid.has(entry.name)) {
+            if (!deferred) deferred = entry;
+            return null;
+        }
+        return entry;
+    };
     if (Array.isArray(presetNames)) {
         for (let i = 0; i < presetNames.length; i++) {
             const name = presetNames[i];
             if (typeof name !== 'string' || !name || name === excludeName) continue;
-            return { keyed: true, name, value: i, selectValue: name };
+            const picked = consider({ keyed: true, name, value: i, selectValue: name });
+            if (picked) return picked;
         }
-        return null;
+        return deferred;
     }
     for (const [name, value] of Object.entries(presetNames)) {
         if (!name || name === excludeName) continue;
         if (value === undefined || value === null) continue;
-        return { keyed: false, name, value, selectValue: String(value) };
+        const picked = consider({ keyed: false, name, value, selectValue: String(value) });
+        if (picked) return picked;
     }
-    return null;
+    return deferred;
 }
 
 /**
