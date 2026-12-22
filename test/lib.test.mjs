@@ -10,6 +10,7 @@ import {
     lean, cardDataHash, isPersonaHashV2, personaHashV1, personaHash, remotePersonaHash,
     decisionMatches, removeDecision, mergeSyncDecisions,
     isSuspiciousApiUrl, sanitizeIncomingConnProfile,
+    findPresetEntry, pickFallbackPreset, presetOptionValues,
 } from '../lib.js';
 
 const msg = (mes, extra = {}) => ({ name: 'Alice', is_user: false, is_system: false, mes, ...extra });
@@ -304,6 +305,88 @@ test('sanitizeIncomingConnProfile preserves clean local URL when incoming is poi
     assert.equal(res3.preservedLocalUrl, false);
     assert.equal(res3.reason, 'looks_like_api_key');
     assert.equal(res3.profile['api-url'], poisoned['api-url']);
+});
+
+test('findPresetEntry and pickFallbackPreset handle keyed arrays, non-keyed numeric/string maps, index 0, and sole preset', () => {
+    // Keyed array (e.g. textgenerationwebui, kobold, novel, instruct, context, sysprompt, reasoning)
+    const keyed = ['Default', 'Roleplay', 'Creative'];
+    assert.deepEqual(findPresetEntry(keyed, 'Default'), { keyed: true, name: 'Default', value: 0, selectValue: 'Default' });
+    assert.deepEqual(findPresetEntry(keyed, 'Roleplay'), { keyed: true, name: 'Roleplay', value: 1, selectValue: 'Roleplay' });
+    assert.equal(findPresetEntry(keyed, 'Missing'), null);
+    assert.deepEqual(pickFallbackPreset(keyed, 'Default'), { keyed: true, name: 'Roleplay', value: 1, selectValue: 'Roleplay' });
+    assert.deepEqual(pickFallbackPreset(keyed, 'Roleplay'), { keyed: true, name: 'Default', value: 0, selectValue: 'Default' });
+    assert.equal(pickFallbackPreset(['Only'], 'Only'), null);
+    assert.equal(pickFallbackPreset(['', 'Only'], 'Only'), null);
+    assert.equal(pickFallbackPreset([], 'Only'), null);
+
+    // Non-keyed object with numeric indices (index 0 must be treated as valid, not falsy)
+    const numericMap = { Default: 0, Claude: 1, GPT: 2 };
+    assert.deepEqual(findPresetEntry(numericMap, 'Default'), { keyed: false, name: 'Default', value: 0, selectValue: '0' });
+    assert.deepEqual(findPresetEntry(numericMap, 'Claude'), { keyed: false, name: 'Claude', value: 1, selectValue: '1' });
+    assert.equal(findPresetEntry(numericMap, 'Missing'), null);
+    assert.equal(findPresetEntry(numericMap, 'toString'), null);
+    assert.deepEqual(pickFallbackPreset(numericMap, 'Claude'), { keyed: false, name: 'Default', value: 0, selectValue: '0' });
+    assert.deepEqual(pickFallbackPreset(numericMap, 'Default'), { keyed: false, name: 'Claude', value: 1, selectValue: '1' });
+    assert.equal(pickFallbackPreset({ Only: 0 }, 'Only'), null);
+
+    // Non-keyed object with non-numeric string values
+    const stringMap = { Default: 'Default.json', Custom: 'Custom.json' };
+    assert.deepEqual(findPresetEntry(stringMap, 'Default'), { keyed: false, name: 'Default', value: 'Default.json', selectValue: 'Default.json' });
+    assert.deepEqual(pickFallbackPreset(stringMap, 'Default'), { keyed: false, name: 'Custom', value: 'Custom.json', selectValue: 'Custom.json' });
+    assert.equal(pickFallbackPreset({ Only: 'Only.json' }, 'Only'), null);
+
+    // Null/undefined map values and invalid inputs
+    const sparseMap = { Broken: null, Undef: undefined, Valid: 0 };
+    assert.equal(findPresetEntry(sparseMap, 'Broken'), null);
+    assert.equal(findPresetEntry(sparseMap, 'Undef'), null);
+    assert.deepEqual(pickFallbackPreset(sparseMap, 'Other'), { keyed: false, name: 'Valid', value: 0, selectValue: '0' });
+    assert.equal(findPresetEntry(null, 'Default'), null);
+    assert.equal(pickFallbackPreset(null, 'Default'), null);
+
+    // Option value candidates across keyed, non-keyed, index 0, and findPreset() fallback
+    assert.deepEqual(presetOptionValues('Roleplay', findPresetEntry(keyed, 'Roleplay')), ['Roleplay']);
+    assert.deepEqual(presetOptionValues('Default', findPresetEntry(numericMap, 'Default'), 0), ['0', 'Default']);
+    assert.deepEqual(presetOptionValues('Default', findPresetEntry(stringMap, 'Default'), 'Default.json'), ['Default.json', 'Default']);
+    assert.deepEqual(presetOptionValues('Stale', null, 0), ['Stale', '0']);
+    assert.deepEqual(presetOptionValues('Stale', null, -1), ['Stale']);
+    assert.deepEqual(presetOptionValues('Stale', null, undefined), ['Stale']);
+
+    // Filtering: skip malformed presets not in validNames, prefer non-avoidNames, fall back to valid avoided preset
+    const mixedKeyed = ['Active', 'Malformed', 'QueuedDel', 'Healthy'];
+    assert.deepEqual(
+        pickFallbackPreset(mixedKeyed, 'Active', { validNames: new Set(['Active', 'QueuedDel', 'Healthy']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: true, name: 'Healthy', value: 3, selectValue: 'Healthy' },
+    );
+    assert.deepEqual(
+        pickFallbackPreset(['Active', 'Malformed', 'QueuedDel'], 'Active', { validNames: new Set(['Active', 'QueuedDel']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: true, name: 'QueuedDel', value: 2, selectValue: 'QueuedDel' },
+    );
+    assert.equal(
+        pickFallbackPreset(['Active', 'Malformed'], 'Active', { validNames: new Set(['Active']) }),
+        null,
+    );
+    assert.equal(
+        pickFallbackPreset(['Active', 'Other'], 'Active', { validNames: new Set() }),
+        null,
+    );
+
+    const mixedMap = { Active: 0, Malformed: 1, QueuedDel: 2, Healthy: 3 };
+    assert.deepEqual(
+        pickFallbackPreset(mixedMap, 'Active', { validNames: new Set(['Active', 'QueuedDel', 'Healthy']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: false, name: 'Healthy', value: 3, selectValue: '3' },
+    );
+    assert.deepEqual(
+        pickFallbackPreset({ Healthy: 0, Active: 1, QueuedDel: 2 }, 'Active', { validNames: new Set(['Healthy', 'Active', 'QueuedDel']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: false, name: 'Healthy', value: 0, selectValue: '0' },
+    );
+    assert.deepEqual(
+        pickFallbackPreset({ Active: 0, Malformed: 1, QueuedDel: 'Q.json' }, 'Active', { validNames: new Set(['Active', 'QueuedDel']), avoidNames: new Set(['QueuedDel']) }),
+        { keyed: false, name: 'QueuedDel', value: 'Q.json', selectValue: 'Q.json' },
+    );
+    assert.equal(
+        pickFallbackPreset({ Active: 0, Malformed: 1 }, 'Active', { validNames: new Set(['Active']) }),
+        null,
+    );
 });
 
 

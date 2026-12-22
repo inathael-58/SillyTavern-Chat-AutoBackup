@@ -257,6 +257,31 @@
 #cab_modal .cab_problem .cab_primary { border-color: var(--SmartThemeQuoteColor, #e18a24); font-weight: 700; }
 #cab_modal .menu_button.disabled { opacity: 0.5; pointer-events: none; }
 #cab_modal .cab_linkish { cursor: pointer; text-decoration: underline; }
+#cab_modal .cab_sync_err {
+    flex-shrink: 0;
+    margin: 8px 14px 0;
+    padding: 8px 10px;
+    border: 1px solid var(--cab-p-line, var(--SmartThemeBorderColor));
+    border-left: 3px solid var(--cab-p-danger, var(--SmartThemeBodyColor));
+    border-radius: 6px;
+    background: var(--cab-p-surface2, var(--SmartThemeBlurTintColor));
+    color: var(--cab-p-danger, var(--SmartThemeBodyColor));
+    font-size: 0.88em;
+    line-height: 1.45;
+    max-height: 30vh;
+    max-height: 30dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+#cab_modal .cab_sync_err[hidden] { display: none; }
+#cab_modal .cab_inuse {
+    font-size: 0.85em;
+    font-weight: 600;
+    color: var(--cab-p-warn, var(--SmartThemeQuoteColor));
+    overflow-wrap: anywhere;
+}
 
 /* ---------------------------------------------------------------- v2.4: sync badge
  * Top of the screen, on every page, while sync checks or writes (wait before opening a chat).
