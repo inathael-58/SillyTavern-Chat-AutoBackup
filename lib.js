@@ -531,4 +531,62 @@ export function sanitizeIncomingConnProfile(incomingObj, existingLocalObj = null
     return { profile, preservedLocalUrl: false, reason: check.reason };
 }
 
+// ---------------------------------------------------------------- preset list helpers
+
+/**
+ * Look up a preset by name in SillyTavern's `preset_names` structure.
+ * Supports both keyed arrays (`['Default', 'Main']`) and non-keyed object maps
+ * (`{ Default: 0, Main: 1 }` or `{ Default: 'Default.json' }`), treating index `0` as valid.
+ */
+export function findPresetEntry(presetNames, name) {
+    if (!presetNames || typeof presetNames !== 'object' || typeof name !== 'string' || !name) return null;
+    if (Array.isArray(presetNames)) {
+        const idx = presetNames.indexOf(name);
+        if (idx < 0) return null;
+        return { keyed: true, name, value: idx, selectValue: name };
+    }
+    if (!Object.prototype.hasOwnProperty.call(presetNames, name)) return null;
+    const value = presetNames[name];
+    if (value === undefined || value === null) return null;
+    return { keyed: false, name, value, selectValue: String(value) };
+}
+
+/**
+ * Pick another available preset in `preset_names` to switch to before deleting `excludeName`.
+ * Returns `null` when no other valid preset exists (e.g. sole preset in that API).
+ */
+export function pickFallbackPreset(presetNames, excludeName) {
+    if (!presetNames || typeof presetNames !== 'object') return null;
+    if (Array.isArray(presetNames)) {
+        for (let i = 0; i < presetNames.length; i++) {
+            const name = presetNames[i];
+            if (typeof name !== 'string' || !name || name === excludeName) continue;
+            return { keyed: true, name, value: i, selectValue: name };
+        }
+        return null;
+    }
+    for (const [name, value] of Object.entries(presetNames)) {
+        if (!name || name === excludeName) continue;
+        if (value === undefined || value === null) continue;
+        return { keyed: false, name, value, selectValue: String(value) };
+    }
+    return null;
+}
+
+/**
+ * Candidate `<option value="...">` strings that may represent a preset across ST and TauriTavern.
+ */
+export function presetOptionValues(name, entry = null, foundValue = undefined) {
+    const out = [];
+    const add = v => {
+        if (v === undefined || v === null || v === false || v === -1) return;
+        const s = String(v);
+        if (s !== '' && !out.includes(s)) out.push(s);
+    };
+    if (entry) add(entry.selectValue);
+    add(name);
+    add(foundValue);
+    return out;
+}
+
 

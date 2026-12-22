@@ -19,6 +19,7 @@ import {
     classifyChatSync, filterDeltaChatEntries,
     lean, cardDataHash, PERSONA_HASH_V, isPersonaHashV2, personaHashV1, personaHash, isImageDataUrl, remotePersonaHash,
     removeDecision, mergeSyncDecisions, isSuspiciousApiUrl, sanitizeIncomingConnProfile,
+    findPresetEntry, pickFallbackPreset, presetOptionValues,
 } from './lib.js';
 const MODULE = 'chat_autobackup';
 const DB_NAME = 'ST_ChatAutoBackup';
@@ -29,7 +30,7 @@ const SIGS = 'sigs';        // per-snapshot message signatures, used to describe
 const CACHE = 'cache';      // persisted card/persona fingerprint hashes (avoids full re-reads on cold start)
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const LOG = '[ChatAutoBackup]';
-const VERSION = '2.16.3'; // keep in sync with manifest.json
+const VERSION = '2.16.4'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -4601,16 +4602,26 @@ function showSyncDecisions() {
                 <b>ซิงค์ — เลือกฉบับที่จะใช้</b>
                 <div class="cab_close menu_button fa-solid fa-xmark" title="ปิด"></div>
             </div>
+            <div class="cab_sync_err" id="cab_sync_err" role="alert" hidden></div>
             <div class="cab_list" id="cab_sync_list"></div>
             <div class="cab_foot" id="cab_sync_foot"></div>
         </div>`);
+    const errEl = wrap.querySelector('#cab_sync_err');
+    const showErr = msg => {
+        if (!errEl) return;
+        const text = String(msg ?? '').trim();
+        errEl.textContent = text;
+        errEl.hidden = !text;
+    };
+    const clearErr = () => showErr('');
     let busy = false;
     const act = (btn, { confirm = null, work, label = '' }) => async () => {
         if (busy) return;
+        clearErr();
         if (confirm) {
             busy = true;
             let ok = false;
-            try { ok = await confirm(); } catch (e) { console.error(LOG, e); toast.err(String(e?.message ?? e), 'ซิงค์'); }
+            try { ok = await confirm(); } catch (e) { console.error(LOG, e); const msg = String(e?.message ?? e); showErr(msg); toast.err(msg, 'ซิงค์'); }
             if (!ok) { busy = false; return; }
         } else {
             busy = true;
@@ -4623,8 +4634,12 @@ function showSyncDecisions() {
                 if (label) btn.textContent = label;
                 return await work();
             }, { wait: true });
-            if (lockRes?.busy) toast.warn('กำลังซิงค์กับ Dropbox อยู่ — รอสักครู่แล้วลองใหม่อีกครั้ง', 'ซิงค์');
-        } catch (e) { console.error(LOG, e); toast.err(String(e?.message ?? e), 'ซิงค์'); }
+            if (lockRes?.busy) {
+                const msg = 'กำลังซิงค์กับ Dropbox อยู่ — รอสักครู่แล้วลองใหม่อีกครั้ง';
+                showErr(msg);
+                toast.warn(msg, 'ซิงค์');
+            }
+        } catch (e) { console.error(LOG, e); const msg = String(e?.message ?? e); showErr(msg); toast.err(msg, 'ซิงค์'); }
         if (!lockRes?.busy) notifySynced('decision'); // a chat written or created here: lists elsewhere refresh
         busy = false;
         renderSyncStatus();
@@ -4640,10 +4655,12 @@ function showSyncDecisions() {
         wrap.querySelector('#cab_sync_list').innerHTML = items.map((x, i) => {
             const k = SYNC_KIND[x.kind] ?? SYNC_KIND.conflict;
             if (x.kind === 'itemdel') {
+                const presetInUse = isPresetInUse(x.item);
                 return `
             <section class="cab_problem">
                 <h4>${escapeHtml(x.t.label)}</h4>
                 <p><b>${escapeHtml(k.title)}</b> · ${escapeHtml(k.why)}</p>
+                ${presetInUse ? `<p class="cab_inuse">กำลังเลือกใช้อยู่ในเครื่องนี้</p>` : ''}
                 <div class="cab_buttons">
                     <div class="menu_button cab_primary" data-i="${i}" data-a="idellocal">ลบในเครื่องนี้ด้วย</div>
                     <div class="menu_button" data-i="${i}" data-a="ikeep">เก็บไว้ (ส่งกลับขึ้น Dropbox)</div>
@@ -4709,7 +4726,14 @@ function showSyncDecisions() {
         wrap.querySelectorAll('[data-a]').forEach(btn => {
             const item = items[Number(btn.dataset.i)];
             const a = btn.dataset.a;
-            const confirm = a === 'idellocal' ? () => confirmSheet(`ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`, { danger: true })
+            const confirm = a === 'idellocal' ? async () => {
+                let msg = `ลบ "${item.t.label}" ในเครื่องนี้ด้วย?`;
+                if (item.item?.type === 'preset' && await inUseHere(item.item)) {
+                    const fb = fallbackPresetFor(item.item.apiId, item.item.name);
+                    if (fb) msg += `\n\npreset นี้กำลังเลือกใช้อยู่ในเครื่องนี้ — ระบบจะสลับไปใช้ "${fb.name}" ก่อนแล้วจึงลบ`;
+                }
+                return await confirmSheet(msg, { danger: true });
+            }
                 : a === 'iremote' ? () => confirmSheet(`ใช้ฉบับ Dropbox แทน "${item.t.label}" ในเครื่องนี้?`, { okLabel: 'ใช้ฉบับ Dropbox' })
                 : a === 'ilocal' ? () => confirmSheet(`ส่งฉบับในเครื่องของ "${item.t.label}" ทับใน Dropbox?\nเครื่องอื่นจะได้ฉบับนี้ตอนซิงค์ครั้งถัดไป`, { okLabel: 'ส่งทับ' })
                 : a === 'remote' && item.local.count ? () => confirmSheet(`เขียนฉบับ Dropbox (${item.remote.count} ข้อความ) ทับแชท "${item.t.chatId}" ในเครื่องนี้ (${item.local.count} ข้อความ)?\nฉบับในเครื่องจะเก็บไว้ในรายการ backup`, { okLabel: 'ใช้ฉบับ Dropbox' })
@@ -4732,7 +4756,7 @@ function showSyncDecisions() {
                     } else if (a === 'idellocal') {
                         const fresh = await localItemForDelete(item.item, item.t.key);
                         if (fresh) {
-                            await deleteItemLocally(fresh);
+                            await deleteItemLocally(fresh, { switchIfInUse: true });
                             setItemBaseWritten(item.t.key, { deleted: true, rev: item.rev, byUser: true });
                         } else {
                             setItemBase(item.t.key, { deleted: true, rev: item.rev, byUser: true });
@@ -4782,7 +4806,8 @@ function showSyncDecisions() {
                     picked = sync.decisions.filter(x => x.kind === 'itemdel');
                     if (!picked.length) return false;
                     if (bulkKind === 'ikeepall') return true;
-                    return await confirmSheet(`ลบ ${picked.length} รายการนี้ในเครื่องนี้ด้วย?\n${picked.map(x => x.t.label).join('\n')}`, { danger: true });
+                    const note = picked.some(x => isPresetInUse(x.item)) ? '\n\n(preset ที่กำลังเลือกใช้อยู่จะถูกสลับไปใช้ preset อื่นก่อนลบ)' : '';
+                    return await confirmSheet(`ลบ ${picked.length} รายการนี้ในเครื่องนี้ด้วย?\n${picked.map(x => x.t.label).join('\n')}${note}`, { danger: true });
                 }
                 if (bulkKind === 'purge') {
                     picked = sync.decisions.filter(x => x.kind === 'new' || x.kind === 'gone');
@@ -4826,7 +4851,7 @@ function showSyncDecisions() {
                                     if (del) {
                                         const fresh = await localItemForDelete(x.item, x.t.key);
                                         if (fresh) {
-                                            await deleteItemLocally(fresh, { refresh: false });
+                                            await deleteItemLocally(fresh, { refresh: false, switchIfInUse: true });
                                             if (fresh.type === 'card') deletedCards = true;
                                             if (fresh.type === 'persona') deletedPersonas = true;
                                             setItemBaseWritten(x.t.key, { deleted: true, rev: x.rev, byUser: true });
@@ -5782,6 +5807,19 @@ async function stPersonas() {
     return personasModule;
 }
 
+function isPresetInUse(item) {
+    if (item?.type !== 'preset') return false;
+    try { return presetManager(item.apiId)?.getSelectedPresetName?.() === item.name; } catch { return false; }
+}
+
+function fallbackPresetFor(apiId, excludeName) {
+    const pm = presetManager(apiId);
+    let list;
+    try { list = pm?.getPresetList?.(apiId); } catch { return null; }
+    if (!list?.preset_names) return null;
+    return pickFallbackPreset(list.preset_names, excludeName);
+}
+
 /**
  * A card or persona this side can't delete on its own: the open chat's character, or the
  * persona in use. Deleting those under ST's feet breaks the chat, so the user decides.
@@ -5797,7 +5835,7 @@ async function inUseHere(item) {
         const c = ctx(), pu = c.powerUserSettings;
         return pu?.default_persona === item.id || (!!c.name1 && pu?.personas?.[item.id] === c.name1);
     }
-    if (item.type === 'preset') { try { return presetManager(item.apiId)?.getSelectedPresetName?.() === item.name; } catch { return false; } }
+    if (item.type === 'preset') return isPresetInUse(item);
     return false;
 }
 
@@ -5846,17 +5884,42 @@ async function deletePresetLocally(apiId, name) {
         const res = await stFetch('/api/presets/delete', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ apiId, name }) });
         if (!res.ok && res.status !== 404) throw new Error(`ลบ preset "${name}" ไม่สำเร็จ (${res.status})`); // 404: file already gone
         const pm = presetManager(apiId);
+        let foundValue;
+        try { foundValue = pm?.findPreset?.(name); } catch { /* ignore */ }
         const list = pm?.getPresetList?.(apiId);
+        let entry = null;
         if (list?.presets && list.preset_names) {
             const { presets, preset_names } = list;
-            const keyed = Array.isArray(preset_names);
-            const idx = keyed ? preset_names.indexOf(name) : preset_names[name];
-            if (idx !== undefined && idx >= 0) {
-                if (keyed) { preset_names.splice(idx, 1); presets.splice(idx, 1); } else delete preset_names[name];
-                const value = String(keyed ? name : idx);
-                if (pm.select && typeof jQuery === 'function') jQuery(pm.select).find('option').filter((_, o) => o.value === value).remove();
+            entry = findPresetEntry(preset_names, name);
+            if (entry) {
+                if (entry.keyed) {
+                    preset_names.splice(entry.value, 1);
+                    if (Array.isArray(presets)) {
+                        if (pm.isAdvancedFormatting?.()) {
+                            const pIdx = presets[entry.value]?.name === name
+                                ? entry.value
+                                : presets.findIndex(p => p && typeof p === 'object' && p.name === name);
+                            if (pIdx >= 0) presets.splice(pIdx, 1);
+                            else if (entry.value < presets.length) presets.splice(entry.value, 1);
+                        } else if (entry.value < presets.length) {
+                            presets.splice(entry.value, 1);
+                        }
+                    }
+                } else {
+                    delete preset_names[name];
+                }
+            } else if (pm.isAdvancedFormatting?.() && Array.isArray(presets)) {
+                const pIdx = presets.findIndex(p => p && typeof p === 'object' && p.name === name);
+                if (pIdx >= 0) presets.splice(pIdx, 1);
             }
         }
+        if (pm?.select && typeof jQuery === 'function') {
+            const optVals = new Set(presetOptionValues(name, entry, foundValue));
+            jQuery(pm.select).find('option').filter((_, o) =>
+                optVals.has(String(o.value)) || o.textContent?.trim() === name
+            ).remove();
+        }
+        if (localPresets().has(key)) throw new Error(`ลบ preset "${name}" ออกจากรายการไม่สำเร็จ`);
     } finally {
         forgetDeletedHere(key);
         releaseSelfDelete(key);
@@ -5864,10 +5927,24 @@ async function deletePresetLocally(apiId, name) {
 }
 
 /** Delete a Quick Reply set, regex script, lorebook, preset, card or persona here because another device deleted it. */
-async function deleteItemLocally(item, { refresh = true } = {}) {
+async function deleteItemLocally(item, { refresh = true, switchIfInUse = false } = {}) {
     if (item.type === 'wi') { await deleteLorebookLocally(item.name); return; }
     if (item.type === 'preset') {
-        if (await inUseHere(item)) throw new Error('กำลังใช้ preset นี้อยู่ — เลือก preset อื่นก่อน');
+        if (await inUseHere(item)) {
+            if (!switchIfInUse) throw new Error('กำลังใช้ preset นี้อยู่ — เลือก preset อื่นก่อน');
+            const pm = presetManager(item.apiId);
+            const fallback = fallbackPresetFor(item.apiId, item.name);
+            if (!fallback) {
+                throw new Error(`ไม่สามารถลบ "${item.name}" ได้ เพราะเป็น preset เดียวที่เหลืออยู่ — สร้างหรือเลือก preset อื่นก่อน`);
+            }
+            if (typeof pm?.selectPreset !== 'function') {
+                throw new Error(`ไม่สามารถสลับออกจาก preset "${item.name}" ได้ — เลือก preset อื่นก่อน`);
+            }
+            await pm.selectPreset(fallback.keyed ? fallback.name : String(fallback.value));
+            if (await inUseHere(item)) {
+                throw new Error(`สลับไปใช้ preset "${fallback.name}" ไม่สำเร็จ — เลือก preset อื่นก่อนแล้วลองใหม่`);
+            }
+        }
         await deletePresetLocally(item.apiId, item.name);
         return;
     }
