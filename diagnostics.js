@@ -85,34 +85,39 @@ export function createDiagnostics(o) {
 
         const before = log.length;
         const wasOpen = !!o.isOpen();
-        if (!wasOpen) {
-            try { await o.open(); } catch (err) { reportError('เปิดแผงไม่ได้', err); }
+        try {
+            if (!wasOpen) {
+                try { await o.open(); } catch (err) { reportError('เปิดแผงไม่ได้', err); }
+            }
+            await new Promise(r => setTimeout(r, 700));
+            const ov = o.overlay();
+            add('overlay', ov ? `inDOM=${document.body.contains(ov)} parent=${elName(ov.parentElement)} ${elName(ov)}` : 'ไม่มี');
+            if (ov) {
+                const cs = getComputedStyle(ov);
+                add('overlay style', `display:${cs.display} visibility:${cs.visibility} opacity:${cs.opacity} position:${cs.position} z:${cs.zIndex} transform:${cs.transform}`);
+                add('overlay rect', rect(ov)); // a height of 0 means position:fixed is sized against something other than the screen
+                const fr = o.frame?.();
+                if (fr) { const cf = getComputedStyle(fr); add('frame', `${rect(fr)} opacity:${cf.opacity} transform:${cf.transform}`); }
+                const target = fr || ov;
+                const r = target.getBoundingClientRect();
+                const pts = r.width && r.height
+                    ? [[0.5, 0.15], [0.5, 0.5], [0.5, 0.85]].map(([fx, fy]) => [r.left + r.width * fx, r.top + r.height * fy])
+                    : [[innerWidth / 2, innerHeight / 2]];
+                add('ที่จุดบนจอ', pts.map(([x, y]) => {
+                    const el = document.elementFromPoint(x, y);
+                    return `${Math.round(x)},${Math.round(y)}=${ov.contains(el) ? 'แผง' : elName(el)}`;
+                }).join(' · '));
+                const br = fixedBreakers(ov);
+                add('ตัวบัง fixed', br.length ? br.join(' | ') : 'ไม่มี');
+            }
+            add('log', '');
+            lines.push(...log.slice(Math.max(0, before - 8)).map(x => '  ' + x));
+            return lines.join('\n');
+        } finally {
+            try {
+                if (!wasOpen && o.isOpen()) await o.close();
+            } catch { /* Preserve the measurement result or error. */ }
         }
-        await new Promise(r => setTimeout(r, 700));
-        const ov = o.overlay();
-        add('overlay', ov ? `inDOM=${document.body.contains(ov)} parent=${elName(ov.parentElement)} ${elName(ov)}` : 'ไม่มี');
-        if (ov) {
-            const cs = getComputedStyle(ov);
-            add('overlay style', `display:${cs.display} visibility:${cs.visibility} opacity:${cs.opacity} position:${cs.position} z:${cs.zIndex} transform:${cs.transform}`);
-            add('overlay rect', rect(ov)); // a height of 0 means position:fixed is sized against something other than the screen
-            const fr = o.frame?.();
-            if (fr) { const cf = getComputedStyle(fr); add('frame', `${rect(fr)} opacity:${cf.opacity} transform:${cf.transform}`); }
-            const target = fr || ov;
-            const r = target.getBoundingClientRect();
-            const pts = r.width && r.height
-                ? [[0.5, 0.15], [0.5, 0.5], [0.5, 0.85]].map(([fx, fy]) => [r.left + r.width * fx, r.top + r.height * fy])
-                : [[innerWidth / 2, innerHeight / 2]];
-            add('ที่จุดบนจอ', pts.map(([x, y]) => {
-                const el = document.elementFromPoint(x, y);
-                return `${Math.round(x)},${Math.round(y)}=${ov.contains(el) ? 'แผง' : elName(el)}`;
-            }).join(' · '));
-            const br = fixedBreakers(ov);
-            add('ตัวบัง fixed', br.length ? br.join(' | ') : 'ไม่มี');
-        }
-        add('log', '');
-        lines.push(...log.slice(Math.max(0, before - 8)).map(x => '  ' + x));
-        if (!wasOpen && o.isOpen()) { try { await o.close(); } catch { /* ignore */ } }
-        return lines.join('\n');
     }
 
     /** Put the Diagnose button into `btnHost` and its report box after `boxAfter` (default: after btnHost). */
