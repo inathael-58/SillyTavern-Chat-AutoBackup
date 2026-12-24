@@ -7,7 +7,7 @@ export function openModal(innerHtml, diagnostics) {
 
     const wrap = document.createElement('div');
     wrap.id = 'cab_modal';
-    diagnostics.noteOpen();
+    diagnostics?.noteOpen?.();
     wrap.innerHTML = innerHtml;
     document.body.appendChild(wrap);
 
@@ -17,7 +17,7 @@ export function openModal(innerHtml, diagnostics) {
     const onKey = e => { if (e.key === 'Escape' && !document.getElementById('cab_confirm')) close(); };
     document.addEventListener('keydown', onKey);
     function close() {
-        diagnostics.noteClose();
+        diagnostics?.noteClose?.();
         stopFitting();
         document.removeEventListener('keydown', onKey);
         wrap.remove();

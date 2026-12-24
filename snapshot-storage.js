@@ -30,7 +30,7 @@ export function txDone(tx) {
     return new Promise((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); });
 }
 
-export function createSnapshotStorage({ toast, log, onLocalSnapshot }) {
+export function createSnapshotStorage({ toast, log, onLocalSnapshot, onDelete, onClear }) {
     let dbPromise = null;
     let dbConn = null;
 
@@ -94,7 +94,7 @@ export function createSnapshotStorage({ toast, log, onLocalSnapshot }) {
                     d.createObjectStore(CACHE, { keyPath: 'k' });
                 }
             };
-            req.onblocked = () => toast.warn('มีแท็บ SillyTavern อื่นที่ยังใช้ extension เวอร์ชันเก่าอยู่ — ปิดหรือรีเฟรชแท็บนั้นก่อน');
+            req.onblocked = () => toast?.warn?.('มีแท็บ SillyTavern อื่นที่ยังใช้ extension เวอร์ชันเก่าอยู่ — ปิดหรือรีเฟรชแท็บนั้นก่อน');
             req.onsuccess = () => {
                 clearTimeout(timer);
                 const d = req.result;
@@ -118,7 +118,7 @@ export function createSnapshotStorage({ toast, log, onLocalSnapshot }) {
             tx.objectStore(PAYLOAD).put({ id, ...payload });
             if (sigs) tx.objectStore(SIGS).put({ id, head: sigs.head, msgs: sigs.msgs });
             await txDone(tx);
-            if (!meta.cloud) onLocalSnapshot(meta.key);
+            if (!meta.cloud) onLocalSnapshot?.(meta.key);
             return id;
         });
     }
@@ -192,7 +192,7 @@ export function createSnapshotStorage({ toast, log, onLocalSnapshot }) {
 
     async function dbDelete(ids) {
         if (!ids.length) return;
-        if (recentSnapText && ids.includes(recentSnapText.id)) recentSnapText = null;
+        onDelete?.(ids);
         return withDb(async d => {
             const tx = d.transaction([META, PAYLOAD, SIGS], 'readwrite');
             for (const id of ids) {
@@ -205,7 +205,7 @@ export function createSnapshotStorage({ toast, log, onLocalSnapshot }) {
     }
 
     async function dbClearAll() {
-        recentSnapText = null;
+        onClear?.();
         return withDb(async d => {
             const tx = d.transaction([META, PAYLOAD, SIGS], 'readwrite');
             for (const name of [META, PAYLOAD, SIGS]) tx.objectStore(name).clear();

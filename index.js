@@ -127,6 +127,23 @@ const toast = {
     err: (m, t) => globalThis.toastr?.error(m, t ?? 'Chat Backup'),
 };
 
+const {
+    db, resetDb, withDb, dbAdd, dbPutMeta, dbMarkCloud, dbGetSigs, dbGetSigsMany,
+    dbAllSigs, dbMetaByKey, dbAllMeta, dbPayload, dbDelete, dbClearAll,
+    dbAllCache, dbPutCacheMany, dbDeleteCache,
+} = createSnapshotStorage({
+    toast,
+    log: LOG,
+    onLocalSnapshot: key => {
+        cloud.gen.set(key, (cloud.gen.get(key) || 0) + 1);
+        cloud.unsent?.add(key);
+    },
+    onDelete: ids => {
+        if (recentSnapText && ids.includes(recentSnapText.id)) recentSnapText = null;
+    },
+    onClear: () => { recentSnapText = null; },
+});
+
 // In-memory cache for hot localStorage JSON maps (sync bases, item bases, cloud records,
 // deleted-here set) so loops never re-parse hundreds of KB of JSON on every item.
 const lsCache = new Map();
@@ -1834,19 +1851,6 @@ const cloud = {
     coldRetryTimer: null,
 };
 const HELD_RECHECK_MS = 10 * 60_000;
-
-const {
-    db, resetDb, withDb, dbAdd, dbPutMeta, dbMarkCloud, dbGetSigs, dbGetSigsMany,
-    dbAllSigs, dbMetaByKey, dbAllMeta, dbPayload, dbDelete, dbClearAll,
-    dbAllCache, dbPutCacheMany, dbDeleteCache,
-} = createSnapshotStorage({
-    toast,
-    log: LOG,
-    onLocalSnapshot: key => {
-        cloud.gen.set(key, (cloud.gen.get(key) || 0) + 1);
-        cloud.unsent?.add(key);
-    },
-});
 
 // What Dropbox changed since the last full listing (list_folder cursor), minus this device's
 // own writes. Lets the background check cost one small request instead of a full sync.
