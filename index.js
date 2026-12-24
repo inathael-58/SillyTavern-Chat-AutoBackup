@@ -7,7 +7,9 @@
  * server), gzip-compressed, de-duplicated, and pruned per chat.
  */
 
-import { bindViewportFit } from './viewport-fit.js';
+import { confirmSheet, openModal as openBackupModal } from './backup-dialogs.js';
+import { createSnapshotStorage, META, pack, txDone, unpack } from './snapshot-storage.js';
+import { createPockyMigration } from './pocky-migration.js';
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
@@ -23,12 +25,6 @@ import {
     findPresetEntry, pickFallbackPreset, presetOptionValues,
 } from './lib.js';
 const MODULE = 'chat_autobackup';
-const DB_NAME = 'ST_ChatAutoBackup';
-const DB_VERSION = 3;
-const META = 'meta';
-const PAYLOAD = 'payload';
-const SIGS = 'sigs';        // per-snapshot message signatures, used to describe what changed
-const CACHE = 'cache';      // persisted card/persona fingerprint hashes (avoids full re-reads on cold start)
 const SNAP_VERSION = 2;     // meta.sv — snapshots below this get their preview/signatures rebuilt
 const LOG = '[ChatAutoBackup]';
 const VERSION = '2.16.4'; // keep in sync with manifest.json
@@ -131,6 +127,23 @@ const toast = {
     err: (m, t) => globalThis.toastr?.error(m, t ?? 'Chat Backup'),
 };
 
+const {
+    db, resetDb, withDb, dbAdd, dbPutMeta, dbMarkCloud, dbGetSigs, dbGetSigsMany,
+    dbAllSigs, dbMetaByKey, dbAllMeta, dbPayload, dbDelete, dbClearAll,
+    dbAllCache, dbPutCacheMany, dbDeleteCache,
+} = createSnapshotStorage({
+    toast,
+    log: LOG,
+    onLocalSnapshot: key => {
+        cloud.gen.set(key, (cloud.gen.get(key) || 0) + 1);
+        cloud.unsent?.add(key);
+    },
+    onDelete: ids => {
+        if (recentSnapText && ids.includes(recentSnapText.id)) recentSnapText = null;
+    },
+    onClear: () => { recentSnapText = null; },
+});
+
 // In-memory cache for hot localStorage JSON maps (sync bases, item bases, cloud records,
 // deleted-here set) so loops never re-parse hundreds of KB of JSON on every item.
 const lsCache = new Map();
@@ -151,249 +164,6 @@ function lsReadJson(key, fallback) {
 function lsWriteJson(key, val) {
     lsCache.set(key, val);
     localStorage.setItem(key, JSON.stringify(val));
-}
-
-// ---------------------------------------------------------------- compression
-
-const canGzip = typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined';
-
-async function pack(text) {
-    if (!canGzip) return { enc: 'raw', data: text };
-    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
-    const data = await new Response(stream).blob();
-    return { enc: 'gzip', data };
-}
-
-async function unpack(rec) {
-    if (rec.enc === 'raw') return rec.data;
-    const stream = rec.data.stream().pipeThrough(new DecompressionStream('gzip'));
-    return await new Response(stream).text();
-}
-
-// ---------------------------------------------------------------- IndexedDB
-
-let dbPromise = null;
-let dbConn = null;
-
-function resetDb() {
-    const d = dbConn;
-    dbPromise = null;
-    dbConn = null;
-    try { d?.close(); } catch { /* already gone */ }
-}
-
-/**
- * A connection the browser dropped under us. iOS/iPadOS Safari loses it after the app was in
- * the background ("Connection to Indexed Database server lost. Refresh the page to try again.")
- * and every later transaction on it fails until a new connection is opened.
- */
-function isDeadDbError(e) {
-    if (!e || e.name === 'QuotaExceededError') return false;
-    return e.name === 'InvalidStateError' || e.name === 'UnknownError'
-        || /connection|server lost|closing|closed|database/i.test(String(e.message ?? ''));
-}
-
-/** Run `fn(db)`; if the connection turned out to be dead, reopen it and try once more. */
-async function withDb(fn) {
-    try {
-        return await fn(await db());
-    } catch (e) {
-        if (!isDeadDbError(e)) throw e;
-        console.warn(LOG, 'IndexedDB connection lost — reopening', e);
-        resetDb();
-        return await fn(await db());
-    }
-}
-
-const DB_OPEN_TIMEOUT_MS = 10000;
-
-function db() {
-    if (dbPromise) return dbPromise;
-    dbPromise = new Promise((resolve, reject) => {
-        let timedOut = false;
-        // A broken IndexedDB on iOS can leave open() hanging with no answer at all.
-        const timer = setTimeout(() => {
-            timedOut = true;
-            dbPromise = null;
-            reject(new Error('เปิดฐานข้อมูลในเครื่อง (IndexedDB) ไม่ตอบสนอง'));
-        }, DB_OPEN_TIMEOUT_MS);
-        const req = indexedDB.open(DB_NAME, DB_VERSION);
-        req.onupgradeneeded = () => {
-            const d = req.result;
-            if (!d.objectStoreNames.contains(META)) {
-                const s = d.createObjectStore(META, { keyPath: 'id', autoIncrement: true });
-                s.createIndex('key', 'key', { unique: false });
-                s.createIndex('ts', 'ts', { unique: false });
-            }
-            if (!d.objectStoreNames.contains(PAYLOAD)) {
-                d.createObjectStore(PAYLOAD, { keyPath: 'id' });
-            }
-            if (!d.objectStoreNames.contains(SIGS)) {
-                d.createObjectStore(SIGS, { keyPath: 'id' });
-            }
-            if (!d.objectStoreNames.contains(CACHE)) {
-                d.createObjectStore(CACHE, { keyPath: 'k' });
-            }
-        };
-        req.onblocked = () => toast.warn('มีแท็บ SillyTavern อื่นที่ยังใช้ extension เวอร์ชันเก่าอยู่ — ปิดหรือรีเฟรชแท็บนั้นก่อน');
-        req.onsuccess = () => {
-            clearTimeout(timer);
-            const d = req.result;
-            if (timedOut) { d.close(); return; }
-            // Let a newer version in another tab upgrade the database.
-            d.onversionchange = () => { d.close(); if (dbConn === d) resetDb(); };
-            // The browser closed it for us (iOS Safari does this after the app sits in the background).
-            d.onclose = () => { if (dbConn === d) resetDb(); };
-            dbConn = d;
-            resolve(d);
-        };
-        req.onerror = () => { clearTimeout(timer); if (!timedOut) dbPromise = null; reject(req.error); };
-    });
-    return dbPromise;
-}
-
-function reqP(req) {
-    return new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
-}
-
-function txDone(tx) {
-    return new Promise((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); });
-}
-
-async function dbAdd(meta, payload, sigs) {
-    return withDb(async d => {
-        const tx = d.transaction([META, PAYLOAD, SIGS], 'readwrite');
-        const id = await reqP(tx.objectStore(META).add(meta));
-        tx.objectStore(PAYLOAD).put({ id, ...payload });
-        if (sigs) tx.objectStore(SIGS).put({ id, head: sigs.head, msgs: sigs.msgs });
-        await txDone(tx);
-        if (!meta.cloud) {
-            cloud.gen.set(meta.key, (cloud.gen.get(meta.key) || 0) + 1);
-            cloud.unsent?.add(meta.key);
-        }
-        return id;
-    });
-}
-
-async function dbPutMeta(meta, sigs) {
-    return withDb(async d => {
-        const tx = d.transaction([META, SIGS], 'readwrite');
-        tx.objectStore(META).put(meta);
-        if (sigs) tx.objectStore(SIGS).put({ id: meta.id, head: sigs.head, msgs: sigs.msgs });
-        await txDone(tx);
-    });
-}
-
-/** Mark a snapshot as uploaded — only if it still exists (it may have been merged or pruned meanwhile). */
-async function dbMarkCloud(id, ts) {
-    return withDb(async d => {
-        const tx = d.transaction(META, 'readwrite');
-        const store = tx.objectStore(META);
-        const req = store.get(id);
-        req.onsuccess = () => { if (req.result) store.put({ ...req.result, cloud: ts }); };
-        await txDone(tx);
-    });
-}
-
-async function dbGetSigs(id) {
-    return withDb(async d => {
-        const tx = d.transaction(SIGS, 'readonly');
-        return await reqP(tx.objectStore(SIGS).get(id));
-    });
-}
-
-async function dbGetSigsMany(ids) {
-    if (!ids.length) return [];
-    return withDb(async d => {
-        const tx = d.transaction(SIGS, 'readonly');
-        const store = tx.objectStore(SIGS);
-        const rows = await Promise.all(ids.map(id => reqP(store.get(id))));
-        return rows.filter(Boolean);
-    });
-}
-
-async function dbAllSigs() {
-    return withDb(async d => {
-        const tx = d.transaction(SIGS, 'readonly');
-        return await reqP(tx.objectStore(SIGS).getAll());
-    });
-}
-
-async function dbMetaByKey(key) {
-    return withDb(async d => {
-        const tx = d.transaction(META, 'readonly');
-        const list = await reqP(tx.objectStore(META).index('key').getAll(key));
-        return list.sort((a, b) => b.ts - a.ts);
-    });
-}
-
-async function dbAllMeta() {
-    return withDb(async d => {
-        const tx = d.transaction(META, 'readonly');
-        const list = await reqP(tx.objectStore(META).getAll());
-        return list.sort((a, b) => b.ts - a.ts);
-    });
-}
-
-async function dbPayload(id) {
-    return withDb(async d => {
-        const tx = d.transaction(PAYLOAD, 'readonly');
-        return await reqP(tx.objectStore(PAYLOAD).get(id));
-    });
-}
-
-async function dbDelete(ids) {
-    if (!ids.length) return;
-    if (recentSnapText && ids.includes(recentSnapText.id)) recentSnapText = null;
-    return withDb(async d => {
-        const tx = d.transaction([META, PAYLOAD, SIGS], 'readwrite');
-        for (const id of ids) {
-            tx.objectStore(META).delete(id);
-            tx.objectStore(PAYLOAD).delete(id);
-            tx.objectStore(SIGS).delete(id);
-        }
-        await txDone(tx);
-    });
-}
-
-async function dbClearAll() {
-    recentSnapText = null;
-    return withDb(async d => {
-        const tx = d.transaction([META, PAYLOAD, SIGS], 'readwrite');
-        for (const name of [META, PAYLOAD, SIGS]) tx.objectStore(name).clear();
-        await txDone(tx);
-    });
-}
-
-async function dbAllCache() {
-    return withDb(async d => {
-        if (!d.objectStoreNames.contains(CACHE)) return [];
-        const tx = d.transaction(CACHE, 'readonly');
-        return await reqP(tx.objectStore(CACHE).getAll());
-    });
-}
-
-async function dbPutCacheMany(entries) {
-    if (!entries.length) return;
-    return withDb(async d => {
-        if (!d.objectStoreNames.contains(CACHE)) return;
-        const tx = d.transaction(CACHE, 'readwrite');
-        const store = tx.objectStore(CACHE);
-        for (const rec of entries) store.put(rec);
-        await txDone(tx);
-    });
-}
-
-async function dbDeleteCache(keys) {
-    const list = Array.isArray(keys) ? keys : [keys];
-    if (!list.length) return;
-    return withDb(async d => {
-        if (!d.objectStoreNames.contains(CACHE)) return;
-        const tx = d.transaction(CACHE, 'readwrite');
-        const store = tx.objectStore(CACHE);
-        for (const k of list) store.delete(k);
-        await txDone(tx);
-    });
 }
 
 // ---------------------------------------------------------------- message text & signatures (pure logic in lib.js)
@@ -846,117 +616,7 @@ async function importFile(file) {
 
 let browserKey = null; // null = all chats
 
-/** Open the one modal (replacing any other) sized to the visible viewport. Returns { wrap, close }. */
-function openModal(innerHtml) {
-    const old = document.getElementById('cab_modal');
-    if (old) (old._cabClose ?? (() => old.remove()))();
-
-    const wrap = document.createElement('div');
-    wrap.id = 'cab_modal';
-    DIAG.noteOpen();
-    wrap.innerHTML = innerHtml;
-    document.body.appendChild(wrap);
-
-    // Match the *visible* viewport (mobile address bar / keyboard shrink it),
-    // so the dialog — and its close button — can never sit off-screen.
-    const stopFitting = bindViewportFit(wrap);
-    const onKey = e => { if (e.key === 'Escape' && !document.getElementById('cab_confirm')) close(); };
-    document.addEventListener('keydown', onKey);
-    function close() {
-        DIAG.noteClose();
-        stopFitting();
-        document.removeEventListener('keydown', onKey);
-        wrap.remove();
-    }
-
-    wrap._cabClose = close;
-    // Ignore a backdrop click right after opening: it belongs to the tap that opened the dialog.
-    const openedAt = Date.now();
-    wrap.addEventListener('click', e => { if (e.target === wrap && Date.now() - openedAt > 450) close(); });
-    wrap.querySelector('.cab_close')?.addEventListener('click', close);
-    return { wrap, close };
-}
-
-/**
- * In-app confirmation sheet (replaces window.confirm, which misbehaves or blocks in iOS WKWebView /
- * TauriTavern). Sits above #cab_modal without closing it, sizes to visualViewport, ignores backdrop
- * clicks for 450 ms after opening, and intercepts Escape before the modal underneath.
- */
-function confirmSheet(message, { title, okLabel, cancelLabel = 'ยกเลิก', danger = false } = {}) {
-    return new Promise(resolve => {
-        const prev = document.getElementById('cab_confirm');
-        if (prev) prev._cabFinish?.(false);
-
-        const wrap = document.createElement('div');
-        wrap.id = 'cab_confirm';
-        wrap.setAttribute('role', 'dialog');
-        wrap.setAttribute('aria-modal', 'true');
-
-        const dialog = document.createElement('div');
-        dialog.className = 'cab_confirm_dialog';
-
-        const head = document.createElement('div');
-        head.className = 'cab_head';
-        const heading = document.createElement('b');
-        heading.textContent = title || (danger ? 'ยืนยันการลบ' : 'ยืนยัน');
-        const closeBtn = document.createElement('button');
-        closeBtn.type = 'button';
-        closeBtn.className = 'cab_close menu_button fa-solid fa-xmark';
-        closeBtn.title = 'ปิด';
-        closeBtn.setAttribute('aria-label', 'ปิด');
-        head.append(heading, closeBtn);
-
-        const body = document.createElement('div');
-        body.className = 'cab_confirm_body';
-        body.textContent = String(message ?? '');
-
-        const actions = document.createElement('div');
-        actions.className = 'cab_confirm_actions';
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'menu_button cab_confirm_cancel';
-        cancelBtn.textContent = cancelLabel;
-        const okBtn = document.createElement('button');
-        okBtn.type = 'button';
-        okBtn.className = `menu_button cab_confirm_ok ${danger ? 'cab_confirm_danger' : 'cab_confirm_primary'}`;
-        okBtn.textContent = okLabel || (danger ? 'ลบ' : 'ยืนยัน');
-        actions.append(cancelBtn, okBtn);
-
-        dialog.append(head, body, actions);
-        wrap.appendChild(dialog);
-        document.body.appendChild(wrap);
-
-        // Passive touchstart enables :active press feedback on iOS WebKit.
-        wrap.addEventListener('touchstart', () => {}, { passive: true });
-
-        const stopFitting = bindViewportFit(wrap);
-
-        let settled = false;
-        function finish(result) {
-            if (settled) return;
-            settled = true;
-            stopFitting();
-            document.removeEventListener('keydown', onKey, true);
-            wrap.remove();
-            resolve(!!result);
-        }
-        const onKey = e => {
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopImmediatePropagation();
-                finish(false);
-            }
-        };
-        document.addEventListener('keydown', onKey, true);
-        wrap._cabFinish = finish;
-
-        const openedAt = Date.now();
-        wrap.addEventListener('click', e => { if (e.target === wrap && Date.now() - openedAt > 450) finish(false); });
-        closeBtn.addEventListener('click', () => finish(false));
-        cancelBtn.addEventListener('click', () => finish(false));
-        okBtn.addEventListener('click', () => finish(true));
-    });
-}
+const openModal = innerHtml => openBackupModal(innerHtml, DIAG);
 
 async function openBrowser(key) {
     await flushBriefly();
@@ -2153,7 +1813,7 @@ async function reloadWithFreshFiles() {
         await flush();
         // cache: 'reload' fetches from the server and overwrites the browser's cached copy,
         // so the page reload below picks up the new files.
-        await Promise.all(['index.js', 'lib.js', 'viewport-fit.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
+        await Promise.all(['index.js', 'lib.js', 'snapshot-storage.js', 'backup-dialogs.js', 'pocky-migration.js', 'viewport-fit.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
             fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
     } finally {
         location.reload();
@@ -6733,215 +6393,17 @@ async function resolveItem(x, how) {
     if (x.entry.type === 'persona') await refreshPersonaList();
 }
 
-// ---------------------------------------------------------------- leftovers from Pocky chat vault
-//
-// Pocky keeps every snapshot uncompressed in its own IndexedDB database, and
-// uninstalling the extension does not remove it. These helpers read it one
-// record at a time (never getAll — that is what made Safari run out of memory),
-// import what matters, and delete it.
-
-const POCKY_DB = 'sillytavern-chat-vault';
-const POCKY_LATEST = 'latest-backups';
-const POCKY_HISTORY = 'backup-history';
-
-/** true / false, or null when the browser can't list databases. */
-async function pockyDbExists() {
-    if (typeof indexedDB?.databases !== 'function') return null;
-    try { return (await indexedDB.databases()).some(d => d.name === POCKY_DB); } catch { return null; }
-}
-
-/** Open Pocky's database without creating it; resolves null when it doesn't exist. */
-function openPockyDb() {
-    return new Promise((resolve, reject) => {
-        let created = false;
-        const req = indexedDB.open(POCKY_DB);
-        req.onupgradeneeded = () => { created = true; };
-        req.onsuccess = () => {
-            const d = req.result;
-            d.onversionchange = () => d.close();
-            if (created) { d.close(); indexedDB.deleteDatabase(POCKY_DB); resolve(null); return; }
-            resolve(d);
-        };
-        req.onerror = () => reject(req.error);
-    });
-}
-
-function pockyStillInstalled() {
-    return !!document.querySelector('[id^="chat_vault_"], [class*="chat-vault-cat"]');
-}
-
-async function pockyStats(d) {
-    const names = [...d.objectStoreNames];
-    const count = async store => (names.includes(store) ? await reqP(d.transaction(store, 'readonly').objectStore(store).count()) : 0);
-    return { chats: await count(POCKY_LATEST), history: await count(POCKY_HISTORY) };
-}
-
-function pockyToSnapshot(r) {
-    const content = String(r?.content ?? '');
-    if (!content.trim() || !r?.chatId) return null;
-    const d = deriveFromJsonl(content);
-    if (!d.count) return null;
-    const isGroup = r.entityType === 'group';
-    const entity = String(r.entityId ?? '');
-    const chatId = String(r.chatId);
-    return {
-        d,
-        jsonl: content,
-        meta: {
-            key: `${isGroup ? 'g' : 'c'}:${entity}:${chatId}`,
-            type: isGroup ? 'group' : 'character',
-            chatId,
-            groupId: isGroup ? entity : null,
-            avatar: isGroup ? null : entity,
-            label: String(r.characterName || entity || chatId),
-            ts: Date.parse(r.savedAt) || Date.now(),
-            hash: d.hash,
-            count: d.count,
-            preview: d.preview,
-            previewName: d.previewName,
-            swipe: d.swipe,
-            rawSize: content.length,
-            reason: 'import',
-            source: 'pocky',
-            note: r.isCheckpoint && r.checkpointName ? String(r.checkpointName).slice(0, 80) : '',
-            shrunk: false,
-            mergedSwipes: 0,
-            sv: SNAP_VERSION,
-        },
-    };
-}
-
-/** Import each chat's newest Pocky backup plus its named checkpoints. */
-async function importFromPocky(progress) {
-    const pd = await openPockyDb();
-    if (!pd) return { added: 0, skipped: 0 };
-    try {
-        const names = [...pd.objectStoreNames];
-        const keys = [];
-        if (names.includes(POCKY_LATEST)) {
-            for (const k of await reqP(pd.transaction(POCKY_LATEST, 'readonly').objectStore(POCKY_LATEST).getAllKeys())) keys.push([POCKY_LATEST, k]);
-        }
-        if (names.includes(POCKY_HISTORY)) {
-            // Walk the history one record at a time and remember only the checkpoints' keys.
-            const store = pd.transaction(POCKY_HISTORY, 'readonly').objectStore(POCKY_HISTORY);
-            await new Promise((res, rej) => {
-                let n = 0;
-                const cur = store.openCursor();
-                cur.onsuccess = () => {
-                    const c = cur.result;
-                    if (!c) return res();
-                    if (c.value?.isCheckpoint) keys.push([POCKY_HISTORY, c.primaryKey]);
-                    if (++n % 50 === 0) progress?.(`กำลังค้นหาจุดคืนค่าที่ตั้งชื่อไว้… (${n})`);
-                    c.continue();
-                };
-                cur.onerror = () => rej(cur.error);
-            });
-        }
-
-        const all = await dbAllMeta();
-        for (const m of all) if ((m.sv || 0) < SNAP_VERSION) { try { await upgradeSnapshot(m); } catch { /* ignore */ } }
-        const seen = new Set(all.map(m => `${m.key}|${m.hash}`));
-        let added = 0, skipped = 0;
-        for (let i = 0; i < keys.length; i++) {
-            progress?.(`กำลังนำเข้า ${i + 1}/${keys.length}…`);
-            const [storeName, k] = keys[i];
-            let rec;
-            try { rec = await reqP(pd.transaction(storeName, 'readonly').objectStore(storeName).get(k)); } catch { skipped++; continue; }
-            let snap;
-            try { snap = pockyToSnapshot(rec); } catch { snap = null; }
-            rec = null;
-            if (!snap) { skipped++; continue; }
-            const id = `${snap.meta.key}|${snap.meta.hash}`;
-            if (seen.has(id)) {
-                // Same content already here; still keep a checkpoint's name.
-                if (snap.meta.note) {
-                    const same = all.find(m => `${m.key}|${m.hash}` === id);
-                    if (same && !same.note) { same.note = snap.meta.note; await dbPutMeta(same); }
-                }
-                skipped++;
-                continue;
-            }
-            const packed = await pack(snap.jsonl);
-            snap.meta.size = packed.enc === 'gzip' ? packed.data.size : snap.jsonl.length;
-            const newId = await dbAdd(snap.meta, packed, snap.d.sigs);
-            all.push({ ...snap.meta, id: newId });
-            seen.add(id);
-            added++;
-        }
-        return { added, skipped };
-    } finally {
-        pd.close();
-    }
-}
-
-function deletePockyDb() {
-    return new Promise((resolve, reject) => {
-        const req = indexedDB.deleteDatabase(POCKY_DB);
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error);
-        req.onblocked = () => toast.warn('Pocky ยังเปิดฐานข้อมูลอยู่ในแท็บอื่น — ปิดหรือรีเฟรชแท็บนั้นแล้วการลบจะทำต่อเอง');
-    });
-}
-
-async function storageUsed() {
-    try { return (await navigator.storage?.estimate?.())?.usage ?? null; } catch { return null; }
-}
-
-async function refreshPockyPanel() {
-    const box = document.getElementById('cab_pocky');
-    const info = document.getElementById('cab_pocky_info');
-    if (!box || !info) return;
-    let exists = await pockyDbExists();
-    let stats = null;
-    if (exists !== false) {
-        try {
-            const pd = await openPockyDb();
-            if (pd) { stats = await pockyStats(pd); pd.close(); exists = true; } else exists = false;
-        } catch (e) { console.warn(LOG, e); }
-    }
-    box.hidden = !exists;
-    if (!exists) return;
-    const used = await storageUsed();
-    info.textContent = `พบฐานข้อมูลของ Pocky: ${stats?.chats ?? '?'} แชท, ประวัติ ${stats?.history ?? '?'} snapshot (ไม่บีบอัด)`
-        + (used != null ? ` · เว็บไซต์นี้ใช้พื้นที่เบราว์เซอร์รวม ${fmtBytes(used)}` : '')
-        + (pockyStillInstalled() ? ' · ⚠ Pocky ยังติดตั้งอยู่ ถอนการติดตั้งก่อน ไม่อย่างนั้นมันจะสร้างข้อมูลใหม่ขึ้นมาอีก' : '');
-}
-
-function wirePockyPanel() {
-    const imp = document.getElementById('cab_pocky_import');
-    const del = document.getElementById('cab_pocky_delete');
-    const info = document.getElementById('cab_pocky_info');
-    if (!imp || !del) return;
-    let busy = false;
-    const run = fn => async () => {
-        if (busy) return;
-        busy = true;
-        imp.classList.add('disabled'); del.classList.add('disabled');
-        try { await fn(); } catch (e) { console.error(LOG, e); toast.err(String(e?.message ?? e)); }
-        busy = false;
-        imp.classList.remove('disabled'); del.classList.remove('disabled');
-    };
-    imp.addEventListener('click', run(async () => {
-        if (!(await confirmSheet('นำเข้า backup ล่าสุดของแต่ละแชท และจุดคืนค่าที่ตั้งชื่อไว้ จาก Pocky?\n(ประวัติอัตโนมัติอื่น ๆ จะไม่นำเข้า)', { okLabel: 'นำเข้า' }))) return;
-        await flush();
-        const { added, skipped } = await importFromPocky(t => { info.textContent = t; });
-        toast.ok(`นำเข้า ${added} snapshot${skipped ? ` · ข้าม ${skipped} (ซ้ำหรือว่าง)` : ''}`, 'นำเข้าจาก Pocky');
-        await refreshPockyPanel();
-        updateIndicator();
-    }));
-    del.addEventListener('click', run(async () => {
-        if (pockyStillInstalled() && !(await confirmSheet('Pocky ยังติดตั้งอยู่ ถ้าลบตอนนี้ มันจะเริ่มเก็บข้อมูลใหม่อีก ควรถอนการติดตั้ง Pocky ก่อน\n\nลบต่อเลยไหม?', { okLabel: 'ลบต่อ', danger: true }))) return;
-        if (!(await confirmSheet('ลบฐานข้อมูลของ Pocky ทั้งหมดในเบราว์เซอร์นี้?\n\nสิ่งที่ยังไม่ได้นำเข้าจะหายถาวร — backup ของ Chat Auto Backup ไม่ได้รับผลกระทบ', { danger: true }))) return;
-        const before = await storageUsed();
-        info.textContent = 'กำลังลบ…';
-        await deletePockyDb();
-        const after = await storageUsed();
-        toast.ok(before != null && after != null
-            ? `พื้นที่เบราว์เซอร์ ${fmtBytes(before)} → ${fmtBytes(after)} (Safari อาจอัปเดตตัวเลขช้า)`
-            : 'ลบแล้ว', 'ลบฐานข้อมูล Pocky แล้ว');
-        await refreshPockyPanel();
-    }));
-}
+const { wirePockyPanel, refreshPockyPanel } = createPockyMigration({
+    snapshotVersion: SNAP_VERSION,
+    toast,
+    log: LOG,
+    dbAllMeta,
+    dbAdd,
+    dbPutMeta,
+    upgradeSnapshot,
+    flush,
+    updateIndicator,
+});
 
 async function init() {
     // สีที่อ่านออกเสมอ: แผงข้อมูลทึบ สีเน้นตัดกับพื้นจริง (ดู theme-palette.js)
