@@ -7,6 +7,7 @@
  * server), gzip-compressed, de-duplicated, and pruned per chat.
  */
 
+import { bindViewportFit } from './viewport-fit.js';
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
@@ -858,24 +859,12 @@ function openModal(innerHtml) {
 
     // Match the *visible* viewport (mobile address bar / keyboard shrink it),
     // so the dialog — and its close button — can never sit off-screen.
-    const vv = window.visualViewport;
-    const fit = () => {
-        wrap.style.top = `${vv ? vv.offsetTop : 0}px`;
-        wrap.style.left = `${vv ? vv.offsetLeft : 0}px`;
-        wrap.style.width = `${vv ? vv.width : window.innerWidth}px`;
-        wrap.style.height = `${vv ? vv.height : window.innerHeight}px`;
-    };
-    fit();
-    vv?.addEventListener('resize', fit);
-    vv?.addEventListener('scroll', fit);
-    window.addEventListener('resize', fit);
+    const stopFitting = bindViewportFit(wrap);
     const onKey = e => { if (e.key === 'Escape' && !document.getElementById('cab_confirm')) close(); };
     document.addEventListener('keydown', onKey);
     function close() {
         DIAG.noteClose();
-        vv?.removeEventListener('resize', fit);
-        vv?.removeEventListener('scroll', fit);
-        window.removeEventListener('resize', fit);
+        stopFitting();
         document.removeEventListener('keydown', onKey);
         wrap.remove();
     }
@@ -940,25 +929,13 @@ function confirmSheet(message, { title, okLabel, cancelLabel = 'ยกเลิ�
         // Passive touchstart enables :active press feedback on iOS WebKit.
         wrap.addEventListener('touchstart', () => {}, { passive: true });
 
-        const vv = window.visualViewport;
-        const fit = () => {
-            wrap.style.top = `${vv ? vv.offsetTop : 0}px`;
-            wrap.style.left = `${vv ? vv.offsetLeft : 0}px`;
-            wrap.style.width = `${vv ? vv.width : window.innerWidth}px`;
-            wrap.style.height = `${vv ? vv.height : window.innerHeight}px`;
-        };
-        fit();
-        vv?.addEventListener('resize', fit);
-        vv?.addEventListener('scroll', fit);
-        window.addEventListener('resize', fit);
+        const stopFitting = bindViewportFit(wrap);
 
         let settled = false;
         function finish(result) {
             if (settled) return;
             settled = true;
-            vv?.removeEventListener('resize', fit);
-            vv?.removeEventListener('scroll', fit);
-            window.removeEventListener('resize', fit);
+            stopFitting();
             document.removeEventListener('keydown', onKey, true);
             wrap.remove();
             resolve(!!result);
@@ -2176,7 +2153,7 @@ async function reloadWithFreshFiles() {
         await flush();
         // cache: 'reload' fetches from the server and overwrites the browser's cached copy,
         // so the page reload below picks up the new files.
-        await Promise.all(['index.js', 'lib.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
+        await Promise.all(['index.js', 'lib.js', 'viewport-fit.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
             fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
     } finally {
         location.reload();
